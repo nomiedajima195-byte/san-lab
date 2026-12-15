@@ -6,7 +6,8 @@ import React, { useState, useEffect, useRef } from "react";
 type TabId = "chaos" | "detour" | "silence";
 
 interface LogEvent {
-  t: number;
+  t: number;     // 経過秒
+  ms: number;    // performance.now() の相対ミリ秒
   type: "tab" | "action" | "easter_egg" | "silence_click" | "freeze_click";
   tab?: TabId;
 }
@@ -14,19 +15,22 @@ interface LogEvent {
 interface CompatibilityProfile {
   name: string;
   duration: number;
-  switchCount: number;         // 気分の移り変わり・探索頻度
-  chaosMoves: number;          // カオスを整理した回数（秩序欲求）
-  eggFound: number;            // 寄り道・イースターエッグ反応数（好奇心・脱線度）
-  silenceClicks: number;       // 空白画面での連打回数
-  freezeClicks: number;        // 15秒強制ローディング中の連打回数（せっかち・耐性指標）
-  freezeFirstClickSec: number | null; // 割り込み発生から最初のクリックまでの秒数 (null = 15秒間一度も触らず静観)
+  switchCount: number;               // 部屋移動回数
+  chaosMoves: number;                // 空間整理回数
+  eggFound: number;                  // 寄り道発見数
+  silenceClicks: number;             // 空白画面でのタップ回数
+  freezeClicks: number;              // 15秒足止め中の連打回数
+  freezeFirstClickMs: number | null; // 足止め発生から初回タップまでのミリ秒
+  avgIntervalMs: number | null;      // 連続操作の平均間隔（ミリ秒）
+  minIntervalMs: number | null;      // 最短の連続操作間隔（ミリ秒・連打の鋭さ）
   tabRatio: { chaos: number; detour: number; silence: number };
-  timeline: TabId[];           // 10秒刻みの滞在タブ
+  timeline: TabId[];                 // 10秒刻みの滞在タブ（18区間）
+  intensityWave: number[];           // 10秒刻みの操作リズム強度（0〜100）
 }
 
 const TEST_DURATION = 180;      // 3分間
 const FREEZE_START_SEC = 70;    // 開始70秒で強制ローディング発生
-const FREEZE_DURATION_SEC = 15; // 15秒間ロック（85秒時点で解除）
+const FREEZE_DURATION_SEC = 15; // 15秒間ロック（85秒で解除）
 
 function encodeProfile(profile: CompatibilityProfile): string {
   const json = JSON.stringify(profile);
@@ -46,6 +50,123 @@ function decodeProfile(code: string): CompatibilityProfile | null {
   }
 }
 
+// --- SVG折れ線グラフ（操作リズムの波形）コンポーネント ---
+function RhythmWaveChart({
+  wave,
+  timeline,
+  tabMeta,
+}: {
+  wave: number[];
+  timeline: TabId[];
+  tabMeta: Record<TabId, { label: string; color: string; short: string }>;
+}) {
+  const width = 600;
+  const height = 84;
+  const padX = 8;
+  const padY = 12;
+  const safeWave = wave && wave.length > 0 ? wave : [0];
+  const stepX =
+    safeWave.length > 1 ? (width - padX * 2) / (safeWave.length - 1) : width - padX * 2;
+
+  const points = safeWave.map((val, i) => {
+    const x = padX + i * stepX;
+    const clamped = Math.max(0, Math.min(100, val));
+    const y = height - padY - (clamped / 100) * (height - padY * 2);
+    return { x, y, val: clamped, tab: timeline[i] || "chaos" };
+  });
+
+  const polylinePoints = points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+  const areaPoints = `${points[0].x.toFixed(1)},${height - padY} ${polylinePoints} ${points[
+    points.length - 1
+  ].x.toFixed(1)},${height - padY}`;
+
+  // 70秒〜85秒（インデックス6〜8付近）の強制足止めゾーンの目安位置
+  const freezeStartX = padX + (7 / 18) * (width - padX * 2);
+  const freezeWidthX = (1.5 / 18) * (width - padX * 2);
+
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#64748b", marginBottom: 4 }}>
+        <span>操作リズムの波（山＝操作密度・連打の勢い ／ 谷＝静観・間合い）</span>
+        <span>0秒 → 180秒</span>
+      </div>
+
+      {/* 1. SVG折れ線波形 */}
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        style={{
+          width: "100%",
+          height: 84,
+          background: "#f8fafc",
+          border: "1px solid #e2e8f0",
+          borderBottom: "none",
+          borderRadius: "6px 6px 0 0",
+          display: "block",
+        }}
+      >
+        {/* 基準ガイド線 */}
+        <line x1={padX} y1={height / 2} x2={width - padX} y2={height / 2} stroke="#e2e8f0" strokeDasharray="3 3" />
+        {/* 中盤の足止め区間ハイライト */}
+        {safeWave.length >= 9 && (
+          <rect
+            x={freezeStartX}
+            y={0}
+            width={freezeWidthX}
+            height={height}
+            fill="rgba(56, 189, 248, 0.14)"
+          />
+        )}
+        {/* 波形エリア塗りつぶし */}
+        <polygon points={areaPoints} fill="rgba(139, 92, 246, 0.14)" />
+        {/* 折れ線 */}
+        <polyline
+          fill="none"
+          stroke="#4f46e5"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          points={polylinePoints}
+        />
+        {/* 各10秒ポイントの色付きドット */}
+        {points.map((p, idx) => (
+          <circle
+            key={idx}
+            cx={p.x}
+            cy={p.y}
+            r={3.5}
+            fill={tabMeta[p.tab]?.color || "#4f46e5"}
+            stroke="#fff"
+            strokeWidth="1.2"
+          />
+        ))}
+      </svg>
+
+      {/* 2. 直下の10秒刻み滞在カラーバー */}
+      <div
+        style={{
+          display: "flex",
+          height: 16,
+          borderRadius: "0 0 6px 6px",
+          overflow: "hidden",
+          border: "1px solid #e2e8f0",
+        }}
+      >
+        {timeline.map((tid, i) => (
+          <div
+            key={i}
+            title={`${(i + 1) * 10}秒時点: ${tabMeta[tid].short}（勢い: ${safeWave[i] ?? 0}）`}
+            style={{
+              flex: 1,
+              background: tabMeta[tid].color,
+              borderRight: "1px solid rgba(255,255,255,0.35)",
+            }}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export default function SanCompatibilityLab() {
   const [phase, setPhase] = useState<"intro" | "running" | "result">("intro");
   const [nickname, setNickname] = useState("");
@@ -55,10 +176,12 @@ export default function SanCompatibilityLab() {
   // 15秒強制ローディング割り込み用ステート
   const [isFrozen, setIsFrozen] = useState(false);
   const [freezeRemaining, setFreezeRemaining] = useState(0);
+  const freezeStartMsRef = useRef<number | null>(null);
   const freezeClicksRef = useRef(0);
-  const freezeFirstClickSecRef = useRef<number | null>(null);
+  const freezeFirstClickMsRef = useRef<number | null>(null);
 
-  // ログ・統計用
+  // 高精度タイムスタンプ・ログ用 ref（クロージャズレ防止）
+  const startTimeMsRef = useRef<number>(0);
   const logsRef = useRef<LogEvent[]>([]);
   const tabTimeRef = useRef<{ chaos: number; detour: number; silence: number }>({
     chaos: 0,
@@ -66,6 +189,8 @@ export default function SanCompatibilityLab() {
     silence: 0,
   });
   const timelineSamplesRef = useRef<TabId[]>([]);
+  const intensitySamplesRef = useRef<number[]>([]);
+  const currentBucketActionsRef = useRef<number>(0);
 
   // --- タブA: カオス整理用ステート ---
   const initialItems = [
@@ -81,14 +206,17 @@ export default function SanCompatibilityLab() {
   ];
   const [chaosItems, setChaosItems] = useState(initialItems);
   const [chaosMoves, setChaosMoves] = useState(0);
+  const chaosMovesRef = useRef(0);
 
   // --- タブB: 寄り道イースターエッグ用ステート ---
   const [readingStep, setReadingStep] = useState(0);
   const [discoveredEggs, setDiscoveredEggs] = useState<Record<string, boolean>>({});
+  const discoveredEggsRef = useRef<Record<string, boolean>>({});
 
   // --- タブC: 空白の待機画面用ステート ---
   const [silenceWaitSec, setSilenceWaitSec] = useState(0);
   const [silenceClicks, setSilenceClicks] = useState(0);
+  const silenceClicksRef = useRef(0);
 
   // --- 結果・比較用 ---
   const [myCode, setMyCode] = useState("");
@@ -96,29 +224,45 @@ export default function SanCompatibilityLab() {
   const [importCode, setImportCode] = useState("");
   const [copyMessage, setCopyMessage] = useState("");
 
+  // 共通のイベント記録ヘルパー（ミリ秒精度）
+  const recordEvent = (type: LogEvent["type"], tab?: TabId) => {
+    const nowMs = performance.now() - startTimeMsRef.current;
+    logsRef.current.push({ t: elapsed, ms: nowMs, type, tab });
+    currentBucketActionsRef.current += 1;
+  };
+
   // テスト開始
   const startTest = () => {
     const label = nickname.trim() || `個体#${Math.floor(100 + Math.random() * 900)}`;
     setNickname(label);
-    logsRef.current = [{ t: 0, type: "tab", tab: "chaos" }];
+
+    startTimeMsRef.current = performance.now();
+    logsRef.current = [{ t: 0, ms: 0, type: "tab", tab: "chaos" }];
     tabTimeRef.current = { chaos: 0, detour: 0, silence: 0 };
     timelineSamplesRef.current = [];
+    intensitySamplesRef.current = [];
+    currentBucketActionsRef.current = 0;
+
     setElapsed(0);
     setActiveTab("chaos");
 
     // 強制ローディング関連リセット
     setIsFrozen(false);
     setFreezeRemaining(0);
+    freezeStartMsRef.current = null;
     freezeClicksRef.current = 0;
-    freezeFirstClickSecRef.current = null;
+    freezeFirstClickMsRef.current = null;
 
     // 作業状態リセット
     setChaosItems([...initialItems].sort(() => Math.random() - 0.5));
     setChaosMoves(0);
+    chaosMovesRef.current = 0;
     setReadingStep(0);
     setDiscoveredEggs({});
+    discoveredEggsRef.current = {};
     setSilenceWaitSec(0);
     setSilenceClicks(0);
+    silenceClicksRef.current = 0;
 
     setPhase("running");
   };
@@ -136,14 +280,20 @@ export default function SanCompatibilityLab() {
           setSilenceWaitSec((s) => s + 1);
         }
 
+        // 10秒ごとに滞在タブと操作勢い（0〜100）をサンプリング
         if (next % 10 === 0) {
           timelineSamplesRef.current.push(activeTab);
+          // 10秒間に12回以上の操作で100に到達するスケール
+          const normalizedIntensity = Math.min(100, Math.round((currentBucketActionsRef.current / 12) * 100));
+          intensitySamplesRef.current.push(normalizedIntensity);
+          currentBucketActionsRef.current = 0;
         }
 
         // 15秒間の強制ローディング制御
         if (next === FREEZE_START_SEC) {
           setIsFrozen(true);
           setFreezeRemaining(FREEZE_DURATION_SEC);
+          freezeStartMsRef.current = performance.now();
         } else if (next > FREEZE_START_SEC && next < FREEZE_START_SEC + FREEZE_DURATION_SEC) {
           setFreezeRemaining(FREEZE_START_SEC + FREEZE_DURATION_SEC - next);
         } else if (next === FREEZE_START_SEC + FREEZE_DURATION_SEC) {
@@ -162,55 +312,79 @@ export default function SanCompatibilityLab() {
     return () => clearInterval(timer);
   }, [phase, activeTab, isFrozen]);
 
-  // 強制ローディング中のクリック・タップ検知
+  // 強制ローディング中のクリック・タップ検知（ミリ秒計測）
   const handleFreezeScreenClick = () => {
     if (!isFrozen) return;
     freezeClicksRef.current += 1;
-    if (freezeFirstClickSecRef.current === null) {
-      freezeFirstClickSecRef.current = Math.max(0, elapsed - FREEZE_START_SEC);
+    if (freezeFirstClickMsRef.current === null && freezeStartMsRef.current !== null) {
+      freezeFirstClickMsRef.current = Math.round(performance.now() - freezeStartMsRef.current);
     }
-    logsRef.current.push({ t: elapsed, type: "freeze_click" });
+    recordEvent("freeze_click");
   };
 
   // タブ切り替え
   const handleTabChange = (newTab: TabId) => {
     if (newTab === activeTab || isFrozen) return;
     setActiveTab(newTab);
-    logsRef.current.push({ t: elapsed, type: "tab", tab: newTab });
+    recordEvent("tab", newTab);
   };
 
   // イースターエッグ発見
   const triggerEgg = (eggId: string) => {
-    if (discoveredEggs[eggId] || isFrozen) return;
-    setDiscoveredEggs((prev) => ({ ...prev, [eggId]: true }));
-    logsRef.current.push({ t: elapsed, type: "easter_egg" });
+    if (discoveredEggsRef.current[eggId] || isFrozen) return;
+    const updated = { ...discoveredEggsRef.current, [eggId]: true };
+    discoveredEggsRef.current = updated;
+    setDiscoveredEggs(updated);
+    recordEvent("easter_egg");
   };
 
   // テスト終了・集計
   const finishTest = (finalElapsed: number) => {
     const logs = logsRef.current;
     const switchCount = Math.max(0, logs.filter((l) => l.type === "tab").length - 1);
-    const eggFound = Object.keys(discoveredEggs).length;
+    const eggFound = Object.keys(discoveredEggsRef.current).length;
     const totalSec = Math.max(1, finalElapsed);
+
+    // 連続操作間隔（ミリ秒）の統計を算出（5秒以内の連続操作を対象）
+    const intervals: number[] = [];
+    for (let i = 1; i < logs.length; i++) {
+      const diff = logs[i].ms - logs[i - 1].ms;
+      if (diff > 30 && diff <= 5000) {
+        intervals.push(diff);
+      }
+    }
+    const avgIntervalMs =
+      intervals.length > 0
+        ? Math.round(intervals.reduce((a, b) => a + b, 0) / intervals.length)
+        : null;
+    const minIntervalMs = intervals.length > 0 ? Math.round(Math.min(...intervals)) : null;
+
+    // 10秒未満で切り上げた場合のフォールバック波形
+    const finalTimeline =
+      timelineSamplesRef.current.length > 0 ? timelineSamplesRef.current : [activeTab];
+    const finalWave =
+      intensitySamplesRef.current.length > 0
+        ? intensitySamplesRef.current
+        : [Math.min(100, currentBucketActionsRef.current * 10)];
 
     const profile: CompatibilityProfile = {
       name: nickname || "匿名個体",
       duration: finalElapsed,
       switchCount,
-      chaosMoves,
+      chaosMoves: chaosMovesRef.current,
       eggFound,
-      silenceClicks,
+      silenceClicks: silenceClicksRef.current,
       freezeClicks: freezeClicksRef.current,
-      freezeFirstClickSec: freezeFirstClickSecRef.current,
+      freezeFirstClickMs: freezeFirstClickMsRef.current,
+      avgIntervalMs,
+      minIntervalMs,
       tabRatio: {
         chaos: Math.round((tabTimeRef.current.chaos / totalSec) * 100),
         detour: Math.round((tabTimeRef.current.detour / totalSec) * 100),
         silence: Math.round((tabTimeRef.current.silence / totalSec) * 100),
       },
-      timeline:
-        timelineSamplesRef.current.length > 0
-          ? timelineSamplesRef.current
-          : [activeTab],
+      timeline: finalTimeline,
+      intensityWave: finalWave,
     };
 
     setMyCode(encodeProfile(profile));
@@ -236,7 +410,71 @@ export default function SanCompatibilityLab() {
     setTimeout(() => setCopyMessage(""), 2500);
   };
 
-  // --- 相性（波長シンクロ率）の計算ロジック ---
+  // --- 行動生体認証の視点に基づく「波形の傾向・可能性解説」生成 ---
+  const generateWaveInsights = (p: CompatibilityProfile): string[] => {
+    const insights: string[] = [];
+
+    // 1. 操作リズム（マイクロ間隔と波の山谷）の解釈
+    if (p.avgIntervalMs !== null && p.avgIntervalMs < 650) {
+      insights.push(
+        `【操作テンポ：高密度・即応型（平均間隔 約${(p.avgIntervalMs / 1000).toFixed(2)}秒）】指先の入力間隔が非常に短く、対象に対して素早く反応・処理を進めようとするリズムが出ています。テンポよく物事を片付けたい傾向がある一方、反応が返ってこない状況ではフラストレーションを感じやすい可能性があります。`
+      );
+    } else if (p.avgIntervalMs !== null && p.avgIntervalMs > 1600) {
+      insights.push(
+        `【操作テンポ：熟考・マイペース型（平均間隔 約${(p.avgIntervalMs / 1000).toFixed(2)}秒）】操作と操作の間にゆったりとした「間（ま）」を取る波形です。衝動的に画面を叩くよりも、状況を観察してから一手ずつ動く傾向（あるいは落ち着いた低回転ペース）がうかがえます。`
+      );
+    } else {
+      insights.push(
+        `【操作テンポ：バランス・状況適応型】急ぎすぎず止まりすぎない一定の入力リズムが保たれており、画面の状況に合わせて無理なくペースを調整している様子が見られます。`
+      );
+    }
+
+    // 2. 秩序欲求 vs 曖昧さ耐性（カオス整理の反応）
+    if (p.chaosMoves >= 7) {
+      insights.push(
+        `【空間・秩序への反応：整頓志向の可能性】散らかった状態を目にすると、無意識にルールや枠組みに沿って並べ直したくなる傾向が出ています。日常でも予定や段取りが整理されている方が安心しやすいタイプかもしれません。`
+      );
+    } else if (p.chaosMoves <= 2) {
+      insights.push(
+        `【空間・秩序への反応：カオス許容・自由型】目の前が雑然としていても無理に整えようとせず、そのまま受け流せる耐性があります。計画通りに進まない状況や曖昧な空気でもストレスを溜めにくい可能性があります。`
+      );
+    }
+
+    // 3. 寄り道・好奇心 vs 効率志向
+    if (p.eggFound >= 2) {
+      insights.push(
+        `【刺激への感度：探索・脱線を楽しむ傾向】本筋とは無関係な違和感や仕掛け（イースターエッグ）をすべて拾い上げており、目的達成よりも「途中の面白がり・寄り道」にエネルギーを割く好奇心型の波形です。`
+      );
+    } else if (p.eggFound === 0) {
+      insights.push(
+        `【刺激への感度：直線・ノイズ遮断型】余計な装飾や脇道に視線を奪われず、目の前の流れを淡々と進める傾向があります（あるいは単純に仕掛けに気づかず通過した可能性もあります）。`
+      );
+    }
+
+    // 4. 15秒足止め（予期せぬ停滞）への反応
+    const fClicks = p.freezeClicks || 0;
+    if (fClicks === 0) {
+      insights.push(
+        `【予期せぬ停滞への反応：静観・待機耐性】15秒間の強制フリーズ中に一度も画面に触れておらず、「止まっている時間」をそのまま受け入れて待てる落ち着きが波形に表れています。`
+      );
+    } else {
+      const secText =
+        p.freezeFirstClickMs !== null
+          ? `発生から${(p.freezeFirstClickMs / 1000).toFixed(1)}秒で最初のタップを検知し、`
+          : "";
+      const burstNote =
+        p.minIntervalMs !== null && p.minIntervalMs < 250
+          ? `最短${p.minIntervalMs}ms間隔の鋭い連打も見られるため、`
+          : "";
+      insights.push(
+        `【予期せぬ停滞への反応：確認・能動アクション型】足止め中に${secText}計${fClicks}回のタップがありました。${burstNote}「何か反応を引き出したい・状況を動かしたい」という能動性や、待ち時間への違和感が指先に表れた可能性があります。`
+      );
+    }
+
+    return insights;
+  };
+
+  // --- 2人の波形比較（シンクロ率 ＋ 真逆の対比ポイント分離表示） ---
   const calcSyncAnalysis = (me: CompatibilityProfile, peer: CompatibilityProfile) => {
     const switchDiff = Math.abs(me.switchCount - peer.switchCount);
     const chaosDiff = Math.abs(me.chaosMoves - peer.chaosMoves);
@@ -244,7 +482,7 @@ export default function SanCompatibilityLab() {
     const silenceDiff = Math.abs(me.silenceClicks - peer.silenceClicks);
     const freezeDiff = Math.abs((me.freezeClicks || 0) - (peer.freezeClicks || 0));
 
-    // ズレが大きいほど減点 (100点満点)
+    // シンクロ率（類似度）
     const penalty =
       switchDiff * 3.5 +
       chaosDiff * 2 +
@@ -253,43 +491,67 @@ export default function SanCompatibilityLab() {
       freezeDiff * 3;
     const score = Math.max(10, Math.min(99, Math.round(100 - penalty)));
 
-    const notes: string[] = [];
+    const similarities: string[] = [];
+    const contrasts: string[] = [];
 
+    // 足止め耐性の比較
     if (freezeDiff >= 5) {
-      notes.push("⚡ 予期せぬ足止め（フリーズ）への耐性が真逆（イライラ連打派 vs 泰然自若・静観派）");
-    } else if ((me.freezeClicks || 0) === 0 && (peer.freezeClicks || 0) === 0) {
-      notes.push("🧘 どちらもトラブルや待機時間に動じず、15秒間ピクリともせず待てる穏やかな同調関係");
-    } else if ((me.freezeClicks || 0) >= 5 && (peer.freezeClicks || 0) >= 5) {
-      notes.push("🔥 どちらも高回転・せっかち気質。テンポは抜群に合うが、2人揃うと待ち時間でソワソワしがち");
-    }
-
-    if (chaosDiff >= 6) {
-      notes.push("⚡ 計画・整理欲求にズレあり（旅行の予定をキッチリ決めたい派 vs 現地で気分で動きたい派）");
+      contrasts.push(
+        `足止め反応が真逆（あなた: ${me.freezeClicks || 0}回 vs ${peer.name}: ${peer.freezeClicks || 0}回）。待ち時間やトラブル時の「焦り方・待ち方」のテンポに面白い対比があります。`
+      );
     } else {
-      notes.push("🤝 空間や予定の「散らかり許容度」が近く、一緒にいて気疲れしにくい");
+      similarities.push(
+        `予期せぬ待ち時間への反応（あなた: ${me.freezeClicks || 0}回 ／ ${peer.name}: ${peer.freezeClicks || 0}回）が近く、時間の流れ方の感覚が同調しています。`
+      );
     }
 
+    // 整理欲求の比較
+    if (chaosDiff >= 6) {
+      contrasts.push(
+        `空間・予定の整理欲求にギャップあり（あなた: ${me.chaosMoves}回 vs ${peer.name}: ${peer.chaosMoves}回）。「きっちり段取りたい派」と「成り行き任せ派」の補完関係になりそうです。`
+      );
+    } else {
+      similarities.push(
+        `散らかりや曖昧さへの許容度が近く、一緒に過ごしていても生活リズムの摩擦が起きにくい組み合わせです。`
+      );
+    }
+
+    // 寄り道感度の比較
     if (eggDiff >= 2) {
-      notes.push("⚡ 脱線・雑談の感度が真逆（目的へ一直線に行きたい派 vs 途中の変な看板で立ち止まる派）");
+      contrasts.push(
+        `寄り道・脱線の感度が正反対（あなた: ${me.eggFound}個 vs ${peer.name}: ${peer.eggFound}個）。目的へ一直線に進む人と、途中の変なもので立ち止まる人の対比が出ています。`
+      );
     } else if (me.eggFound >= 2 && peer.eggFound >= 2) {
-      notes.push("✨ どちらも寄り道・好奇心旺盛。意味のない雑談で永遠に盛り上がれる相棒");
+      similarities.push(
+        `どちらも寄り道ポイントをすべて拾う好奇心旺盛タイプ。本題から外れた雑談で長く盛り上がれる可能性があります。`
+      );
     }
 
-    return { score, notes };
+    // 操作テンポの比較
+    if (me.avgIntervalMs && peer.avgIntervalMs) {
+      const intervalGap = Math.abs(me.avgIntervalMs - peer.avgIntervalMs);
+      if (intervalGap >= 800) {
+        contrasts.push(
+          `指先の操作テンポに約${(intervalGap / 1000).toFixed(1)}秒のクロック差があり、会話や行動の初速に違いが出やすい組み合わせです。`
+        );
+      }
+    }
+
+    return { score, similarities, contrasts };
   };
 
   // 個体の波長タイプラベル
   const describeWaveType = (p: CompatibilityProfile) => {
     const traits: string[] = [];
-    if ((p.freezeClicks || 0) === 0) traits.push("不動の静観タイプ");
-    else if ((p.freezeClicks || 0) >= 6) traits.push("超せっかち連打型");
-    else traits.push("様子見タップ型");
+    if ((p.freezeClicks || 0) === 0) traits.push("静観マイペース型");
+    else if ((p.freezeClicks || 0) >= 6) traits.push("高回転・即応型");
+    else traits.push("様子見アクション型");
 
-    if (p.chaosMoves >= 7) traits.push("キッチリ秩序派");
-    else if (p.chaosMoves <= 2) traits.push("カオス許容派");
+    if (p.chaosMoves >= 7) traits.push("秩序志向");
+    else if (p.chaosMoves <= 2) traits.push("カオス許容");
 
-    if (p.eggFound >= 2) traits.push("寄り道・脱線好き");
-    else traits.push("直線・目的志向");
+    if (p.eggFound >= 2) traits.push("寄り道探索");
+    else traits.push("直線集中");
 
     return traits.join(" / ");
   };
@@ -307,17 +569,16 @@ export default function SanCompatibilityLab() {
     "第4条：最後の段落です。何も起きないまま終わることもあれば、小さな発見が隠れていることもあります。",
   ];
 
-  // 擬似ローディングの進捗率（わざと途中で引っかかる動きを演出）
+  // 擬似ローディングの進捗率
   const fakeProgress = (() => {
     const passed = FREEZE_DURATION_SEC - freezeRemaining;
-    if (passed <= 3) return passed * 22; // 最初の3秒で一気に66%まで進む
-    if (passed <= 12) return 66 + (passed - 3) * 2; // その後84%までじわじわ停滞してイライラさせる
+    if (passed <= 3) return passed * 22;
+    if (passed <= 12) return 66 + (passed - 3) * 2;
     return 85 + (passed - 12) * 5;
   })();
 
   return (
-    <main style={{ maxWidth: 820, margin: "0 auto", padding: "32px 20px", fontFamily: "sans-serif", color: "#111" }}>
-      {/* CSSアニメーション定義 */}
+    <main style={{ maxWidth: 840, margin: "0 auto", padding: "32px 20px", fontFamily: "sans-serif", color: "#111" }}>
       <style>{`
         @keyframes spin {
           0% { transform: rotate(0deg); }
@@ -327,8 +588,8 @@ export default function SanCompatibilityLab() {
 
       <header style={{ borderBottom: "2px solid #111", paddingBottom: 12, marginBottom: 24, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 22, letterSpacing: 1 }}>SAN-Sync // 人間波長・相性チェッカー</h1>
-          <p style={{ margin: "4px 0 0", fontSize: 13, color: "#555" }}>質問ゼロ。「時間・空間・ノイズ」への無意識の振る舞いだけで相性を測る実験</p>
+          <h1 style={{ margin: 0, fontSize: 22, letterSpacing: 1 }}>SAN-Sync // 人間波長・行動リズム観測</h1>
+          <p style={{ margin: "4px 0 0", fontSize: 13, color: "#555" }}>質問ゼロ。「時間・空間・ノイズ」への操作リズムから無意識のクセを可視化する実験</p>
         </div>
         {phase === "running" && (
           <div style={{ fontSize: 20, fontWeight: "bold", fontFamily: "monospace", background: "#111", color: "#fff", padding: "6px 14px", borderRadius: 6 }}>
@@ -345,7 +606,7 @@ export default function SanCompatibilityLab() {
             <li>画面には<strong>3つの奇妙な部屋（A・B・C）</strong>があります。</li>
             <li><strong>正解もノルマもありません。</strong>どの部屋にいても、何を触っても、何もしなくても自由です。</li>
             <li>3分間、自分が「なんとなく居心地がいい・気になる」ように過ごしてください。</li>
-            <li>終了後に発行される<strong>「波長コード」</strong>を仲間と交換すると、2人のシンクロ率が分かります。</li>
+            <li>終了後に<strong>あなたの操作リズム波形と傾向解説</strong>、および仲間と重ねるための<strong>「波長コード」</strong>が発行されます。</li>
           </ul>
 
           <div style={{ marginTop: 20, display: "flex", gap: 10, alignItems: "center" }}>
@@ -369,7 +630,6 @@ export default function SanCompatibilityLab() {
       {/* --- 2. 実行画面（3つの相性テスト ＋ 15秒強制ローディング割り込み） --- */}
       {phase === "running" && (
         <section style={{ position: "relative" }}>
-          {/* 15秒間強制割り込み：疑似ローディングオーバーレイ */}
           {isFrozen && (
             <div
               onClick={handleFreezeScreenClick}
@@ -406,7 +666,6 @@ export default function SanCompatibilityLab() {
                 そのまましばらくお待ちください（自動復帰します）
               </div>
 
-              {/* 途中で停滞する疑似プログレスバー */}
               <div style={{ width: 260, height: 8, background: "#334155", borderRadius: 99, overflow: "hidden" }}>
                 <div
                   style={{
@@ -459,7 +718,8 @@ export default function SanCompatibilityLab() {
                     onClick={() => {
                       setChaosItems([...chaosItems].sort(() => Math.random() - 0.5));
                       setChaosMoves((m) => m + 1);
-                      logsRef.current.push({ t: elapsed, type: "action", tab: "chaos" });
+                      chaosMovesRef.current += 1;
+                      recordEvent("action", "chaos");
                     }}
                     style={{ fontSize: 12, padding: "4px 10px", background: "#f3e8ff", color: "#6b21a8", border: "none", borderRadius: 4, cursor: "pointer" }}
                   >
@@ -476,7 +736,8 @@ export default function SanCompatibilityLab() {
                       key={item.id}
                       onClick={() => {
                         setChaosMoves((m) => m + 1);
-                        logsRef.current.push({ t: elapsed, type: "action", tab: "chaos" });
+                        chaosMovesRef.current += 1;
+                        recordEvent("action", "chaos");
                         setChaosItems((prev) =>
                           [...prev]
                             .map((x) => (x.id === item.id ? { ...x, sorted: !x.sorted } : x))
@@ -524,7 +785,7 @@ export default function SanCompatibilityLab() {
                   <button
                     onClick={() => {
                       setReadingStep((s) => s + 1);
-                      logsRef.current.push({ t: elapsed, type: "action", tab: "detour" });
+                      recordEvent("action", "detour");
                     }}
                     style={{ padding: "8px 18px", background: "#ec4899", color: "#fff", border: "none", borderRadius: 6, fontWeight: "bold", cursor: "pointer" }}
                   >
@@ -553,7 +814,8 @@ export default function SanCompatibilityLab() {
               <div
                 onClick={() => {
                   setSilenceClicks((c) => c + 1);
-                  logsRef.current.push({ t: elapsed, type: "silence_click", tab: "silence" });
+                  silenceClicksRef.current += 1;
+                  recordEvent("silence_click", "silence");
                 }}
                 style={{
                   textAlign: "center",
@@ -587,17 +849,17 @@ export default function SanCompatibilityLab() {
               onClick={() => finishTest(Math.max(1, elapsed))}
               style={{ fontSize: 12, color: "#64748b", background: "none", border: "1px solid #cbd5e1", padding: "6px 12px", borderRadius: 4, cursor: "pointer" }}
             >
-              途中で切り上げて波長を見る
+              途中で切り上げて波形を見る
             </button>
           </div>
         </section>
       )}
 
-      {/* --- 3. 波長比較＆相性ダッシュボード --- */}
+      {/* --- 3. 波形可視化・傾向解説＆相性比較ダッシュボード --- */}
       {phase === "result" && (
         <section>
           {/* 自分の波長コード */}
-          <div style={{ background: "#f1f5f9", padding: 16, borderRadius: 8, marginBottom: 24 }}>
+          <div style={{ background: "#f1f5f9", padding: 16, borderRadius: 8, marginBottom: 20 }}>
             <div style={{ fontSize: 13, fontWeight: "bold", marginBottom: 6 }}>
               あなたの波長コード（コピーして仲間に送り、お互いのコードを重ねてみてください）
             </div>
@@ -618,10 +880,10 @@ export default function SanCompatibilityLab() {
           </div>
 
           {/* 仲間のコード追加 */}
-          <div style={{ display: "flex", gap: 8, marginBottom: 28 }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 24 }}>
             <input
               type="text"
-              placeholder="仲間の波長コードをここに貼り付けて相性をチェック..."
+              placeholder="仲間の波長コードをここに貼り付けて波形を重ねる..."
               value={importCode}
               onChange={(e) => setImportCode(e.target.value)}
               style={{ flex: 1, padding: "10px 12px", fontSize: 13, borderRadius: 6, border: "1px solid #94a3b8" }}
@@ -630,82 +892,114 @@ export default function SanCompatibilityLab() {
               onClick={handleAddPeer}
               style={{ padding: "10px 18px", background: "#8b5cf6", color: "#fff", border: "none", borderRadius: 6, fontSize: 13, fontWeight: "bold", cursor: "pointer" }}
             >
-              波長を重ねる
+              波形を重ねる
             </button>
           </div>
 
-          {/* 波形リスト＆シンクロ判定 */}
-          <h2 style={{ fontSize: 17, marginBottom: 12 }}>波長タイムライン比較（{profiles.length}名）</h2>
-          <div style={{ display: "flex", gap: 16, fontSize: 12, marginBottom: 12 }}>
+          {/* 凡例 */}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 16, fontSize: 12, marginBottom: 14, alignItems: "center" }}>
+            <strong style={{ fontSize: 15 }}>観測波形と傾向リーディング（{profiles.length}名）</strong>
             <span style={{ color: "#8b5cf6", fontWeight: "bold" }}>■ A: 散らかった空間</span>
             <span style={{ color: "#ec4899", fontWeight: "bold" }}>■ B: 退屈な案内文</span>
             <span style={{ color: "#06b6d4", fontWeight: "bold" }}>■ C: 空白の待合室</span>
+            <span style={{ color: "#0284c7", background: "#e0f2fe", padding: "1px 6px", borderRadius: 4 }}>水色帯: 15秒足止め区間</span>
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
             {profiles.map((p, idx) => {
+              const insights = generateWaveInsights(p);
               const sync = idx > 0 ? calcSyncAnalysis(profiles[0], p) : null;
               return (
-                <div key={idx} style={{ border: "1px solid #cbd5e1", borderRadius: 10, padding: 16, background: "#fff" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8 }}>
-                    <strong style={{ fontSize: 16 }}>
+                <div key={idx} style={{ border: "1px solid #cbd5e1", borderRadius: 10, padding: 18, background: "#fff" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+                    <strong style={{ fontSize: 17 }}>
                       {p.name} {idx === 0 && <span style={{ fontSize: 12, color: "#64748b" }}>(あなた)</span>}
                     </strong>
-                    <span style={{ fontSize: 12, color: "#475569", background: "#f8fafc", padding: "3px 8px", borderRadius: 4 }}>
+                    <span style={{ fontSize: 12, fontWeight: "bold", color: "#4338ca", background: "#eef2ff", padding: "4px 10px", borderRadius: 4 }}>
                       {describeWaveType(p)}
                     </span>
                   </div>
 
-                  {/* 10秒刻みカラーバー */}
-                  <div style={{ display: "flex", height: 26, borderRadius: 4, overflow: "hidden", border: "1px solid #e2e8f0", marginBottom: 12 }}>
-                    {p.timeline.map((tid, i) => (
-                      <div
-                        key={i}
-                        title={`${(i + 1) * 10}秒時点: ${tabMeta[tid].short}`}
-                        style={{
-                          flex: 1,
-                          background: tabMeta[tid].color,
-                          borderRight: "1px solid rgba(255,255,255,0.3)",
-                        }}
-                      />
-                    ))}
-                  </div>
+                  {/* SVG折れ線波形 ＋ 滞在カラーバー */}
+                  <RhythmWaveChart wave={p.intensityWave} timeline={p.timeline} tabMeta={tabMeta} />
 
-                  {/* 行動メトリクス */}
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, fontSize: 12, color: "#334155", background: "#f8fafc", padding: 10, borderRadius: 6 }}>
+                  {/* 行動メトリクス一覧 */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, fontSize: 12, color: "#334155", background: "#f8fafc", padding: 10, borderRadius: 6, marginBottom: 14 }}>
                     <div>
                       <div style={{ color: "#64748b" }}>15秒足止め反応</div>
-                      <strong style={{ fontSize: 14 }}>
+                      <strong style={{ fontSize: 13 }}>
                         {(p.freezeClicks || 0) === 0
                           ? "0回 (完全静観)"
-                          : `${p.freezeClicks}回連打 (${p.freezeFirstClickSec ?? 0}秒後)`}
+                          : `${p.freezeClicks}回 (${p.freezeFirstClickMs !== null ? `${(p.freezeFirstClickMs / 1000).toFixed(1)}秒後` : "反応あり"})`}
                       </strong>
                     </div>
                     <div>
-                      <div style={{ color: "#64748b" }}>空間整理回数</div>
-                      <strong style={{ fontSize: 14 }}>{p.chaosMoves} 回</strong>
+                      <div style={{ color: "#64748b" }}>操作テンポ平均</div>
+                      <strong style={{ fontSize: 13 }}>
+                        {p.avgIntervalMs !== null ? `${(p.avgIntervalMs / 1000).toFixed(2)} 秒間隔` : "静観メイン"}
+                      </strong>
                     </div>
                     <div>
-                      <div style={{ color: "#64748b" }}>寄り道発見</div>
-                      <strong style={{ fontSize: 14 }}>{p.eggFound} / 2 個</strong>
+                      <div style={{ color: "#64748b" }}>空間整理 ／ 寄り道</div>
+                      <strong style={{ fontSize: 13 }}>
+                        {p.chaosMoves}回 ／ {p.eggFound}個
+                      </strong>
                     </div>
                     <div>
                       <div style={{ color: "#64748b" }}>部屋移動回数</div>
-                      <strong style={{ fontSize: 14 }}>{p.switchCount} 回</strong>
+                      <strong style={{ fontSize: 13 }}>{p.switchCount} 回</strong>
                     </div>
                   </div>
 
-                  {/* 仲間（2人目以降）の場合、あなたとの波長シンクロ診断を表示 */}
+                  {/* 波形の傾向・可能性解説（行動生体認証の視点） */}
+                  <div style={{ background: "#fafafa", border: "1px solid #e2e8f0", borderRadius: 8, padding: 12 }}>
+                    <div style={{ fontSize: 12, fontWeight: "bold", color: "#334155", marginBottom: 6 }}>
+                      🔍 この波形から読み取れる可能性・行動傾向
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, color: "#475569", lineHeight: 1.75 }}>
+                      {insights.map((text, i) => (
+                        <li key={i} style={{ marginBottom: 4 }}>
+                          {text}
+                        </li>
+                      ))}
+                    </ul>
+                    <div style={{ marginTop: 6, fontSize: 11, color: "#94a3b8" }}>
+                      ※操作リズムは性格の断定ではなく、その時の気分・端末環境・好奇心の向かい方を映す観察メモです。
+                    </div>
+                  </div>
+
+                  {/* 2人目以降の場合：シンクロ率と「真逆の対比」を分けて表示 */}
                   {sync && (
-                    <div style={{ marginTop: 12, padding: 12, background: "#f5f3ff", borderRadius: 8, border: "1px solid #ddd6fe" }}>
-                      <div style={{ fontSize: 14, fontWeight: "bold", color: "#5b21b6", marginBottom: 6 }}>
+                    <div style={{ marginTop: 14, padding: 14, background: "#f5f3ff", borderRadius: 8, border: "1px solid #ddd6fe" }}>
+                      <div style={{ fontSize: 14, fontWeight: "bold", color: "#5b21b6", marginBottom: 8 }}>
                         あなたとの波長シンクロ率：{sync.score}%
                       </div>
-                      <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: "#334155", lineHeight: 1.7 }}>
-                        {sync.notes.map((n, ni) => (
-                          <li key={ni}>{n}</li>
-                        ))}
-                      </ul>
+
+                      {sync.similarities.length > 0 && (
+                        <div style={{ marginBottom: sync.contrasts.length > 0 ? 8 : 0 }}>
+                          <div style={{ fontSize: 12, fontWeight: "bold", color: "#059669", marginBottom: 2 }}>
+                            🤝 似ている・噛み合いやすい波長
+                          </div>
+                          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, color: "#334155", lineHeight: 1.7 }}>
+                            {sync.similarities.map((s, si) => (
+                              <li key={si}>{s}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {sync.contrasts.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: 12, fontWeight: "bold", color: "#d97706", marginBottom: 2 }}>
+                            ⚡ 真逆の対比（面白がり・補完ポイント）
+                          </div>
+                          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, color: "#334155", lineHeight: 1.7 }}>
+                            {sync.contrasts.map((c, ci) => (
+                              <li key={ci}>{c}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
