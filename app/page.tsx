@@ -3,39 +3,42 @@
 import React, { useState, useEffect, useRef } from "react";
 
 // --- 型定義 ---
-type TabId = "structure" | "pioneer" | "precision";
+type TabId = "chaos" | "detour" | "silence";
 
 interface LogEvent {
-  t: number; // 開始からの経過秒 (0 - 180)
-  type: "tab" | "action" | "alert_show" | "alert_click";
+  t: number;
+  type: "tab" | "action" | "easter_egg" | "silence_click" | "freeze_click";
   tab?: TabId;
 }
 
-interface WaveformProfile {
+interface CompatibilityProfile {
   name: string;
   duration: number;
-  switchCount: number;
-  actionCount: number;
-  alertLatency: number | null; // 秒 (null = 無視)
-  tabRatio: { structure: number; pioneer: number; precision: number };
-  timeline: TabId[]; // 10秒刻みの滞在タブ (最大18スロット)
+  switchCount: number;         // 気分の移り変わり・探索頻度
+  chaosMoves: number;          // カオスを整理した回数（秩序欲求）
+  eggFound: number;            // 寄り道・イースターエッグ反応数（好奇心・脱線度）
+  silenceClicks: number;       // 空白画面での連打回数
+  freezeClicks: number;        // 15秒強制ローディング中の連打回数（せっかち・耐性指標）
+  freezeFirstClickSec: number | null; // 割り込み発生から最初のクリックまでの秒数 (null = 15秒間一度も触らず静観)
+  tabRatio: { chaos: number; detour: number; silence: number };
+  timeline: TabId[];           // 10秒刻みの滞在タブ
 }
 
-const TEST_DURATION = 180; // 3分間 (動作確認用に短くしたい場合は 30 などに変更)
-const ALERT_TRIGGER_SEC = 75; // 1分15秒時点で擬似アラート発生
+const TEST_DURATION = 180;      // 3分間
+const FREEZE_START_SEC = 70;    // 開始70秒で強制ローディング発生
+const FREEZE_DURATION_SEC = 15; // 15秒間ロック（85秒時点で解除）
 
-// UTF-8対応 Base64 エンコード/デコード
-function encodeProfile(profile: WaveformProfile): string {
+function encodeProfile(profile: CompatibilityProfile): string {
   const json = JSON.stringify(profile);
   return btoa(encodeURIComponent(json));
 }
 
-function decodeProfile(code: string): WaveformProfile | null {
+function decodeProfile(code: string): CompatibilityProfile | null {
   try {
     const json = decodeURIComponent(atob(code.trim()));
     const parsed = JSON.parse(json);
     if (parsed && typeof parsed.name === "string" && Array.isArray(parsed.timeline)) {
-      return parsed as WaveformProfile;
+      return parsed as CompatibilityProfile;
     }
     return null;
   } catch {
@@ -43,105 +46,111 @@ function decodeProfile(code: string): WaveformProfile | null {
   }
 }
 
-export default function SanLabPrototype() {
-  // 画面フェーズ: intro | running | result
+export default function SanCompatibilityLab() {
   const [phase, setPhase] = useState<"intro" | "running" | "result">("intro");
   const [nickname, setNickname] = useState("");
-  const [activeTab, setActiveTab] = useState<TabId>("structure");
+  const [activeTab, setActiveTab] = useState<TabId>("chaos");
   const [elapsed, setElapsed] = useState(0);
 
-  // 擬似アラート状態
-  const [alertVisible, setAlertVisible] = useState(false);
-  const [alertHandled, setAlertHandled] = useState(false);
-  const alertShownAtRef = useRef<number | null>(null);
+  // 15秒強制ローディング割り込み用ステート
+  const [isFrozen, setIsFrozen] = useState(false);
+  const [freezeRemaining, setFreezeRemaining] = useState(0);
+  const freezeClicksRef = useRef(0);
+  const freezeFirstClickSecRef = useRef<number | null>(null);
 
-  // 行動ログ記録用
+  // ログ・統計用
   const logsRef = useRef<LogEvent[]>([]);
-  const tabTimeRef = useRef<{ structure: number; pioneer: number; precision: number }>({
-    structure: 0,
-    pioneer: 0,
-    precision: 0,
+  const tabTimeRef = useRef<{ chaos: number; detour: number; silence: number }>({
+    chaos: 0,
+    detour: 0,
+    silence: 0,
   });
   const timelineSamplesRef = useRef<TabId[]>([]);
 
-  // 3つのミニ作業用のステート
-  // タブA: 構造・バグ探し
-  const [bugFixed, setBugFixed] = useState<Record<number, boolean>>({});
-  // タブB: カオス・新規アイデア出し
-  const [ideaInput, setIdeaInput] = useState("");
-  const [ideas, setIdeas] = useState<string[]>([]);
-  // タブC: 精密仕分け
-  const [sortIndex, setSortIndex] = useState(0);
-  const [sortScore, setSortScore] = useState(0);
+  // --- タブA: カオス整理用ステート ---
+  const initialItems = [
+    { id: 1, label: "🔴 丸", category: "shape", sorted: false },
+    { id: 2, label: "🟦 四角", category: "shape", sorted: false },
+    { id: 3, label: "🔺 三角", category: "shape", sorted: false },
+    { id: 4, label: "🍎 りんご", category: "food", sorted: false },
+    { id: 5, label: "🍙 おにぎり", category: "food", sorted: false },
+    { id: 6, label: "🍜 ラーメン", category: "food", sorted: false },
+    { id: 7, label: "🌙 月", category: "sky", sorted: false },
+    { id: 8, label: "⚡ 雷", category: "sky", sorted: false },
+    { id: 9, label: "☁️ 雲", category: "sky", sorted: false },
+  ];
+  const [chaosItems, setChaosItems] = useState(initialItems);
+  const [chaosMoves, setChaosMoves] = useState(0);
 
-  // 結果・比較用
+  // --- タブB: 寄り道イースターエッグ用ステート ---
+  const [readingStep, setReadingStep] = useState(0);
+  const [discoveredEggs, setDiscoveredEggs] = useState<Record<string, boolean>>({});
+
+  // --- タブC: 空白の待機画面用ステート ---
+  const [silenceWaitSec, setSilenceWaitSec] = useState(0);
+  const [silenceClicks, setSilenceClicks] = useState(0);
+
+  // --- 結果・比較用 ---
   const [myCode, setMyCode] = useState("");
-  const [profiles, setProfiles] = useState<WaveformProfile[]>([]);
+  const [profiles, setProfiles] = useState<CompatibilityProfile[]>([]);
   const [importCode, setImportCode] = useState("");
   const [copyMessage, setCopyMessage] = useState("");
 
-  // --- ミニ作業用データ ---
-  const bugItems = [
-    { id: 1, text: "ルール1: 全員が朝7時に起きる。ただし夜型シフトの者は朝9時に就寝する。", bug: "矛盾あり" },
-    { id: 2, text: "ルール2: 資源配分は全員均等とする。ただし貢献度上位10%に全資源の95%を配る。", bug: "矛盾あり" },
-    { id: 3, text: "ルール3: 会議はすべて非同期テキストで行う。毎日10時に全員対面で集合する。", bug: "矛盾あり" },
-    { id: 4, text: "ルール4: 発言は完全に自由である。許可のない提案は罰則の対象となる。", bug: "矛盾あり" },
-  ];
-
-  const sortCodes = [
-    { code: "AX-774-B", valid: true },
-    { code: "AX-774-8", valid: false },
-    { code: "BX-102-A", valid: true },
-    { code: "BX-1O2-A", valid: false },
-    { code: "CX-909-C", valid: true },
-    { code: "CX-909-G", valid: false },
-    { code: "DX-551-B", valid: true },
-    { code: "DX-551-D", valid: false },
-  ];
-
-  // --- テスト開始 ---
+  // テスト開始
   const startTest = () => {
     const label = nickname.trim() || `個体#${Math.floor(100 + Math.random() * 900)}`;
     setNickname(label);
-    logsRef.current = [{ t: 0, type: "tab", tab: "structure" }];
-    tabTimeRef.current = { structure: 0, pioneer: 0, precision: 0 };
+    logsRef.current = [{ t: 0, type: "tab", tab: "chaos" }];
+    tabTimeRef.current = { chaos: 0, detour: 0, silence: 0 };
     timelineSamplesRef.current = [];
     setElapsed(0);
-    setActiveTab("structure");
-    setAlertVisible(false);
-    setAlertHandled(false);
-    alertShownAtRef.current = null;
-    setBugFixed({});
-    setIdeas([]);
-    setSortIndex(0);
-    setSortScore(0);
+    setActiveTab("chaos");
+
+    // 強制ローディング関連リセット
+    setIsFrozen(false);
+    setFreezeRemaining(0);
+    freezeClicksRef.current = 0;
+    freezeFirstClickSecRef.current = null;
+
+    // 作業状態リセット
+    setChaosItems([...initialItems].sort(() => Math.random() - 0.5));
+    setChaosMoves(0);
+    setReadingStep(0);
+    setDiscoveredEggs({});
+    setSilenceWaitSec(0);
+    setSilenceClicks(0);
+
     setPhase("running");
   };
 
-  // --- タイマーと行動サンプリング ---
+  // メインタイマー
   useEffect(() => {
     if (phase !== "running") return;
 
     const timer = setInterval(() => {
       setElapsed((prev) => {
         const next = prev + 1;
-
-        // 滞在時間カウント
         tabTimeRef.current[activeTab] += 1;
 
-        // 10秒ごとに現在の滞在タブをサンプリング (最大18スロット)
+        if (activeTab === "silence" && !isFrozen) {
+          setSilenceWaitSec((s) => s + 1);
+        }
+
         if (next % 10 === 0) {
           timelineSamplesRef.current.push(activeTab);
         }
 
-        // 擬似アラートのトリガー
-        if (next === ALERT_TRIGGER_SEC && !alertHandled) {
-          setAlertVisible(true);
-          alertShownAtRef.current = next;
-          logsRef.current.push({ t: next, type: "alert_show" });
+        // 15秒間の強制ローディング制御
+        if (next === FREEZE_START_SEC) {
+          setIsFrozen(true);
+          setFreezeRemaining(FREEZE_DURATION_SEC);
+        } else if (next > FREEZE_START_SEC && next < FREEZE_START_SEC + FREEZE_DURATION_SEC) {
+          setFreezeRemaining(FREEZE_START_SEC + FREEZE_DURATION_SEC - next);
+        } else if (next === FREEZE_START_SEC + FREEZE_DURATION_SEC) {
+          setIsFrozen(false);
+          setFreezeRemaining(0);
         }
 
-        // 終了判定
         if (next >= TEST_DURATION) {
           clearInterval(timer);
           finishTest(next);
@@ -151,66 +160,66 @@ export default function SanLabPrototype() {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [phase, activeTab, alertHandled]);
+  }, [phase, activeTab, isFrozen]);
 
-  // --- タブ切り替え記録 ---
+  // 強制ローディング中のクリック・タップ検知
+  const handleFreezeScreenClick = () => {
+    if (!isFrozen) return;
+    freezeClicksRef.current += 1;
+    if (freezeFirstClickSecRef.current === null) {
+      freezeFirstClickSecRef.current = Math.max(0, elapsed - FREEZE_START_SEC);
+    }
+    logsRef.current.push({ t: elapsed, type: "freeze_click" });
+  };
+
+  // タブ切り替え
   const handleTabChange = (newTab: TabId) => {
-    if (newTab === activeTab) return;
+    if (newTab === activeTab || isFrozen) return;
     setActiveTab(newTab);
     logsRef.current.push({ t: elapsed, type: "tab", tab: newTab });
   };
 
-  // --- アクション記録 ---
-  const recordAction = (tab: TabId) => {
-    logsRef.current.push({ t: elapsed, type: "action", tab });
+  // イースターエッグ発見
+  const triggerEgg = (eggId: string) => {
+    if (discoveredEggs[eggId] || isFrozen) return;
+    setDiscoveredEggs((prev) => ({ ...prev, [eggId]: true }));
+    logsRef.current.push({ t: elapsed, type: "easter_egg" });
   };
 
-  // --- 擬似アラート対応 ---
-  const handleAlertClick = () => {
-    if (!alertVisible) return;
-    setAlertVisible(false);
-    setAlertHandled(true);
-    logsRef.current.push({ t: elapsed, type: "alert_click" });
-  };
-
-  // --- テスト終了・波形集計 ---
+  // テスト終了・集計
   const finishTest = (finalElapsed: number) => {
     const logs = logsRef.current;
-    const switchCount = logs.filter((l) => l.type === "tab").length - 1;
-    const actionCount = logs.filter((l) => l.type === "action").length;
-
-    const showEv = logs.find((l) => l.type === "alert_show");
-    const clickEv = logs.find((l) => l.type === "alert_click");
-    const alertLatency =
-      showEv && clickEv ? Math.max(1, clickEv.t - showEv.t) : null;
-
+    const switchCount = Math.max(0, logs.filter((l) => l.type === "tab").length - 1);
+    const eggFound = Object.keys(discoveredEggs).length;
     const totalSec = Math.max(1, finalElapsed);
-    const tabRatio = {
-      structure: Math.round((tabTimeRef.current.structure / totalSec) * 100),
-      pioneer: Math.round((tabTimeRef.current.pioneer / totalSec) * 100),
-      precision: Math.round((tabTimeRef.current.precision / totalSec) * 100),
-    };
 
-    const profile: WaveformProfile = {
+    const profile: CompatibilityProfile = {
       name: nickname || "匿名個体",
       duration: finalElapsed,
-      switchCount: Math.max(0, switchCount),
-      actionCount,
-      alertLatency,
-      tabRatio,
+      switchCount,
+      chaosMoves,
+      eggFound,
+      silenceClicks,
+      freezeClicks: freezeClicksRef.current,
+      freezeFirstClickSec: freezeFirstClickSecRef.current,
+      tabRatio: {
+        chaos: Math.round((tabTimeRef.current.chaos / totalSec) * 100),
+        detour: Math.round((tabTimeRef.current.detour / totalSec) * 100),
+        silence: Math.round((tabTimeRef.current.silence / totalSec) * 100),
+      },
       timeline:
         timelineSamplesRef.current.length > 0
           ? timelineSamplesRef.current
           : [activeTab],
     };
 
-    const code = encodeProfile(profile);
-    setMyCode(code);
+    setMyCode(encodeProfile(profile));
     setProfiles([profile]);
+    setIsFrozen(false);
     setPhase("result");
   };
 
-  // --- 仲間の波形コードを追加 ---
+  // 仲間のコード追加
   const handleAddPeer = () => {
     const decoded = decodeProfile(importCode);
     if (!decoded) {
@@ -223,40 +232,103 @@ export default function SanLabPrototype() {
 
   const handleCopyCode = () => {
     navigator.clipboard.writeText(myCode);
-    setCopyMessage("コピーしました！仲間に送ってください");
+    setCopyMessage("コピーしました！仲間に送って重ねてみてください");
     setTimeout(() => setCopyMessage(""), 2500);
   };
 
-  // タブごとの色定義
+  // --- 相性（波長シンクロ率）の計算ロジック ---
+  const calcSyncAnalysis = (me: CompatibilityProfile, peer: CompatibilityProfile) => {
+    const switchDiff = Math.abs(me.switchCount - peer.switchCount);
+    const chaosDiff = Math.abs(me.chaosMoves - peer.chaosMoves);
+    const eggDiff = Math.abs(me.eggFound - peer.eggFound);
+    const silenceDiff = Math.abs(me.silenceClicks - peer.silenceClicks);
+    const freezeDiff = Math.abs((me.freezeClicks || 0) - (peer.freezeClicks || 0));
+
+    // ズレが大きいほど減点 (100点満点)
+    const penalty =
+      switchDiff * 3.5 +
+      chaosDiff * 2 +
+      eggDiff * 7 +
+      silenceDiff * 2.5 +
+      freezeDiff * 3;
+    const score = Math.max(10, Math.min(99, Math.round(100 - penalty)));
+
+    const notes: string[] = [];
+
+    if (freezeDiff >= 5) {
+      notes.push("⚡ 予期せぬ足止め（フリーズ）への耐性が真逆（イライラ連打派 vs 泰然自若・静観派）");
+    } else if ((me.freezeClicks || 0) === 0 && (peer.freezeClicks || 0) === 0) {
+      notes.push("🧘 どちらもトラブルや待機時間に動じず、15秒間ピクリともせず待てる穏やかな同調関係");
+    } else if ((me.freezeClicks || 0) >= 5 && (peer.freezeClicks || 0) >= 5) {
+      notes.push("🔥 どちらも高回転・せっかち気質。テンポは抜群に合うが、2人揃うと待ち時間でソワソワしがち");
+    }
+
+    if (chaosDiff >= 6) {
+      notes.push("⚡ 計画・整理欲求にズレあり（旅行の予定をキッチリ決めたい派 vs 現地で気分で動きたい派）");
+    } else {
+      notes.push("🤝 空間や予定の「散らかり許容度」が近く、一緒にいて気疲れしにくい");
+    }
+
+    if (eggDiff >= 2) {
+      notes.push("⚡ 脱線・雑談の感度が真逆（目的へ一直線に行きたい派 vs 途中の変な看板で立ち止まる派）");
+    } else if (me.eggFound >= 2 && peer.eggFound >= 2) {
+      notes.push("✨ どちらも寄り道・好奇心旺盛。意味のない雑談で永遠に盛り上がれる相棒");
+    }
+
+    return { score, notes };
+  };
+
+  // 個体の波長タイプラベル
+  const describeWaveType = (p: CompatibilityProfile) => {
+    const traits: string[] = [];
+    if ((p.freezeClicks || 0) === 0) traits.push("不動の静観タイプ");
+    else if ((p.freezeClicks || 0) >= 6) traits.push("超せっかち連打型");
+    else traits.push("様子見タップ型");
+
+    if (p.chaosMoves >= 7) traits.push("キッチリ秩序派");
+    else if (p.chaosMoves <= 2) traits.push("カオス許容派");
+
+    if (p.eggFound >= 2) traits.push("寄り道・脱線好き");
+    else traits.push("直線・目的志向");
+
+    return traits.join(" / ");
+  };
+
   const tabMeta: Record<TabId, { label: string; color: string; short: string }> = {
-    structure: { label: "A: 構造・矛盾チェック", color: "#3b82f6", short: "構造" },
-    pioneer: { label: "B: 新規アイデア放出", color: "#f59e0b", short: "開拓" },
-    precision: { label: "C: 精密コード仕分け", color: "#10b981", short: "精密" },
+    chaos: { label: "A: 散らかった空間", color: "#8b5cf6", short: "空間" },
+    detour: { label: "B: 退屈な案内文", color: "#ec4899", short: "案内" },
+    silence: { label: "C: 空白の待合室", color: "#06b6d4", short: "待機" },
   };
 
-  // 簡易OSタイプ判定ラベル（観察用）
-  const inferTendency = (p: WaveformProfile) => {
-    const tags: string[] = [];
-    if (p.switchCount >= 5) tags.push("高頻度探索型 (7R傾向)");
-    else if (p.switchCount <= 1) tags.push("一点没頭・定着型 (4R傾向)");
-    else tags.push("バランス遷移型");
+  const detourTexts = [
+    "第1条：この文章は、特定の目的を持たないまま淡々と読み進めるための標準的なテキストです。特に急ぐ必要はありません。",
+    "第2条：多くの人は、意味のない長文を読むとき、無意識に視線を飛ばすか、あるいは別の刺激を探し始めます。",
+    "第3条：ここまで読んだあなたは、すでに全体の半分を通過しました。画面のどこかに奇妙な違和感があるかもしれません。",
+    "第4条：最後の段落です。何も起きないまま終わることもあれば、小さな発見が隠れていることもあります。",
+  ];
 
-    if (p.alertLatency !== null && p.alertLatency <= 5) tags.push("即応・危機管理反応");
-    else if (p.alertLatency === null) tags.push("ノイズ遮断・過集中");
-
-    const maxTab = (Object.keys(p.tabRatio) as TabId[]).reduce((a, b) =>
-      p.tabRatio[a] > p.tabRatio[b] ? a : b
-    );
-    tags.push(`主戦場: ${tabMeta[maxTab].short}`);
-    return tags.join(" / ");
-  };
+  // 擬似ローディングの進捗率（わざと途中で引っかかる動きを演出）
+  const fakeProgress = (() => {
+    const passed = FREEZE_DURATION_SEC - freezeRemaining;
+    if (passed <= 3) return passed * 22; // 最初の3秒で一気に66%まで進む
+    if (passed <= 12) return 66 + (passed - 3) * 2; // その後84%までじわじわ停滞してイライラさせる
+    return 85 + (passed - 12) * 5;
+  })();
 
   return (
     <main style={{ maxWidth: 820, margin: "0 auto", padding: "32px 20px", fontFamily: "sans-serif", color: "#111" }}>
+      {/* CSSアニメーション定義 */}
+      <style>{`
+        @keyframes spin {
+          0% { transform: rotate(0deg); }
+          100% { transform: rotate(360deg); }
+        }
+      `}</style>
+
       <header style={{ borderBottom: "2px solid #111", paddingBottom: 12, marginBottom: 24, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 22, letterSpacing: 1 }}>SAN-Lab // 行動波形観測プロトタイプ</h1>
-          <p style={{ margin: "4px 0 0", fontSize: 13, color: "#555" }}>自己申告ゼロ・操作リズムの足跡だけで脳のOS波形を比較する実験おもちゃ</p>
+          <h1 style={{ margin: 0, fontSize: 22, letterSpacing: 1 }}>SAN-Sync // 人間波長・相性チェッカー</h1>
+          <p style={{ margin: "4px 0 0", fontSize: 13, color: "#555" }}>質問ゼロ。「時間・空間・ノイズ」への無意識の振る舞いだけで相性を測る実験</p>
         </div>
         {phase === "running" && (
           <div style={{ fontSize: 20, fontWeight: "bold", fontFamily: "monospace", background: "#111", color: "#fff", padding: "6px 14px", borderRadius: 6 }}>
@@ -270,10 +342,10 @@ export default function SanLabPrototype() {
         <section style={{ background: "#f8fafc", border: "1px solid #cbd5e1", borderRadius: 10, padding: 24 }}>
           <h2 style={{ marginTop: 0, fontSize: 18 }}>実験ルール（所要時間：3分）</h2>
           <ul style={{ lineHeight: 1.8, fontSize: 14, color: "#334155" }}>
-            <li>画面に<strong>3つの異なる作業タブ（A・B・C）</strong>が用意されています。</li>
-            <li><strong>順番も時間配分も完全に自由</strong>です。全部終わらせる必要はありません。</li>
-            <li>自分が「なんとなく触りたくなるもの」を3分間自由に触ってください。</li>
-            <li>終了後、あなたの動きのクセから生成された<strong>「波形コード」</strong>が発行されます。</li>
+            <li>画面には<strong>3つの奇妙な部屋（A・B・C）</strong>があります。</li>
+            <li><strong>正解もノルマもありません。</strong>どの部屋にいても、何を触っても、何もしなくても自由です。</li>
+            <li>3分間、自分が「なんとなく居心地がいい・気になる」ように過ごしてください。</li>
+            <li>終了後に発行される<strong>「波長コード」</strong>を仲間と交換すると、2人のシンクロ率が分かります。</li>
           </ul>
 
           <div style={{ marginTop: 20, display: "flex", gap: 10, alignItems: "center" }}>
@@ -288,39 +360,70 @@ export default function SanLabPrototype() {
               onClick={startTest}
               style={{ padding: "10px 22px", fontSize: 14, fontWeight: "bold", background: "#111", color: "#fff", border: "none", borderRadius: 6, cursor: "pointer" }}
             >
-              3分間の観測を開始する
+              3分間の波長観測を始める
             </button>
           </div>
         </section>
       )}
 
-      {/* --- 2. 実行画面（3つのミニ作業＋擬似アラート） --- */}
+      {/* --- 2. 実行画面（3つの相性テスト ＋ 15秒強制ローディング割り込み） --- */}
       {phase === "running" && (
         <section style={{ position: "relative" }}>
-          {/* 擬似アラート（割り込み刺激） */}
-          {alertVisible && (
+          {/* 15秒間強制割り込み：疑似ローディングオーバーレイ */}
+          {isFrozen && (
             <div
-              onClick={handleAlertClick}
+              onClick={handleFreezeScreenClick}
               style={{
                 position: "fixed",
-                bottom: 24,
-                right: 24,
-                background: "#dc2626",
+                inset: 0,
+                background: "rgba(15, 23, 42, 0.88)",
+                backdropFilter: "blur(4px)",
+                zIndex: 100,
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
                 color: "#fff",
-                padding: "14px 18px",
-                borderRadius: 8,
-                boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
-                cursor: "pointer",
-                zIndex: 50,
-                fontWeight: "bold",
-                fontSize: 13,
+                cursor: "wait",
+                userSelect: "none",
               }}
             >
-              ⚠️ システム同期ズレ検知：クリックして再調整
+              <div
+                style={{
+                  width: 44,
+                  height: 44,
+                  border: "4px solid rgba(255,255,255,0.2)",
+                  borderTopColor: "#38bdf8",
+                  borderRadius: "50%",
+                  animation: "spin 1s linear infinite",
+                  marginBottom: 18,
+                }}
+              />
+              <div style={{ fontSize: 17, fontWeight: "bold", letterSpacing: 1, marginBottom: 6 }}>
+                システム同期・環境データ再構築中...
+              </div>
+              <div style={{ fontSize: 13, color: "#94a3b8", marginBottom: 20 }}>
+                そのまましばらくお待ちください（自動復帰します）
+              </div>
+
+              {/* 途中で停滞する疑似プログレスバー */}
+              <div style={{ width: 260, height: 8, background: "#334155", borderRadius: 99, overflow: "hidden" }}>
+                <div
+                  style={{
+                    width: `${Math.min(99, fakeProgress)}%`,
+                    height: "100%",
+                    background: "#38bdf8",
+                    transition: "width 0.8s ease",
+                  }}
+                />
+              </div>
+              <div style={{ marginTop: 8, fontSize: 12, fontFamily: "monospace", color: "#cbd5e1" }}>
+                {Math.min(99, fakeProgress)}%
+              </div>
             </div>
           )}
 
-          {/* タブ切り替えバー */}
+          {/* タブ切り替え */}
           <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
             {(Object.keys(tabMeta) as TabId[]).map((tid) => {
               const isSelected = activeTab === tid;
@@ -346,121 +449,135 @@ export default function SanLabPrototype() {
             })}
           </div>
 
-          {/* 作業エリア本体 */}
-          <div style={{ border: "1px solid #cbd5e1", borderRadius: 10, padding: 24, minHeight: 280, background: "#fff" }}>
-            {/* タブA: 構造・矛盾チェック */}
-            {activeTab === "structure" && (
+          <div style={{ border: "1px solid #cbd5e1", borderRadius: 10, padding: 24, minHeight: 300, background: "#fff" }}>
+            {/* テスト1: カオス整理 */}
+            {activeTab === "chaos" && (
               <div>
-                <h3 style={{ marginTop: 0, fontSize: 16, color: "#3b82f6" }}>A: 制度設計の矛盾（バグ）を指摘してください</h3>
-                <p style={{ fontSize: 13, color: "#64748b" }}>論理的に破綻している箇所をクリックして修正フラグを立てます。</p>
-                <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 14 }}>
-                  {bugItems.map((item) => (
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <h3 style={{ marginTop: 0, fontSize: 16, color: "#8b5cf6" }}>A: 雑然と散らかったカード</h3>
+                  <button
+                    onClick={() => {
+                      setChaosItems([...chaosItems].sort(() => Math.random() - 0.5));
+                      setChaosMoves((m) => m + 1);
+                      logsRef.current.push({ t: elapsed, type: "action", tab: "chaos" });
+                    }}
+                    style={{ fontSize: 12, padding: "4px 10px", background: "#f3e8ff", color: "#6b21a8", border: "none", borderRadius: 4, cursor: "pointer" }}
+                  >
+                    かき混ぜる
+                  </button>
+                </div>
+                <p style={{ fontSize: 13, color: "#64748b" }}>
+                  カードをクリックすると種類ごとに整列します。片付けても、散らかしたまま眺めても自由です。
+                </p>
+
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginTop: 16 }}>
+                  {chaosItems.map((item) => (
                     <div
                       key={item.id}
                       onClick={() => {
-                        setBugFixed((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
-                        recordAction("structure");
+                        setChaosMoves((m) => m + 1);
+                        logsRef.current.push({ t: elapsed, type: "action", tab: "chaos" });
+                        setChaosItems((prev) =>
+                          [...prev]
+                            .map((x) => (x.id === item.id ? { ...x, sorted: !x.sorted } : x))
+                            .sort((a, b) => a.category.localeCompare(b.category) || a.id - b.id)
+                        );
                       }}
                       style={{
-                        padding: 12,
-                        borderRadius: 6,
-                        border: "1px solid #e2e8f0",
-                        background: bugFixed[item.id] ? "#eff6ff" : "#f8fafc",
+                        padding: "16px 10px",
+                        textAlign: "center",
+                        borderRadius: 8,
+                        border: item.sorted ? "2px solid #8b5cf6" : "1px dashed #cbd5e1",
+                        background: item.sorted ? "#f5f3ff" : "#fafafa",
                         cursor: "pointer",
-                        display: "flex",
-                        justifyContent: "space-between",
-                        fontSize: 14,
+                        fontSize: 15,
+                        fontWeight: item.sorted ? "bold" : "normal",
+                        transform: item.sorted ? "none" : `rotate(${(item.id % 5) - 2}deg)`,
                       }}
                     >
-                      <span>{item.text}</span>
-                      <span style={{ fontWeight: "bold", color: bugFixed[item.id] ? "#2563eb" : "#94a3b8" }}>
-                        {bugFixed[item.id] ? "✓ バグ修正済" : "未検証"}
-                      </span>
+                      {item.label}
                     </div>
                   ))}
                 </div>
               </div>
             )}
 
-            {/* タブB: 新規アイデア放出 */}
-            {activeTab === "pioneer" && (
-              <div>
-                <h3 style={{ marginTop: 0, fontSize: 16, color: "#f59e0b" }}>B: 新しい実験国家のルールを自由に放り込んでください</h3>
-                <p style={{ fontSize: 13, color: "#64748b" }}>実現可能性は不要。思いついたアイデアを単語でも短文でも追加できます。</p>
-                <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
-                  <input
-                    type="text"
-                    placeholder="例：昼寝を義務化する、通貨に有効期限をつける..."
-                    value={ideaInput}
-                    onChange={(e) => setIdeaInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && ideaInput.trim()) {
-                        setIdeas((prev) => [ideaInput.trim(), ...prev]);
-                        setIdeaInput("");
-                        recordAction("pioneer");
-                      }
-                    }}
-                    style={{ flex: 1, padding: "10px 12px", borderRadius: 6, border: "1px solid #cbd5e1", fontSize: 14 }}
-                  />
+            {/* テスト2: 寄り道イースターエッグ */}
+            {activeTab === "detour" && (
+              <div style={{ position: "relative" }}>
+                <h3 style={{ marginTop: 0, fontSize: 16, color: "#ec4899" }}>B: 淡々とした案内文</h3>
+                <p style={{ fontSize: 13, color: "#64748b" }}>「次へ」を押して読み進めるだけのページです。</p>
+
+                <div style={{ padding: 20, background: "#fdf2f8", borderRadius: 8, marginTop: 14, lineHeight: 1.8, fontSize: 14 }}>
+                  {detourTexts[readingStep % detourTexts.length]}
+                  {readingStep % detourTexts.length === 2 && (
+                    <span
+                      onClick={() => triggerEgg("egg_text")}
+                      style={{ marginLeft: 8, fontSize: 12, color: "#db2777", textDecoration: "underline", cursor: "pointer" }}
+                    >
+                      （※実はこの行の裏側に小さなメモが挟まっている）
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ marginTop: 16, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <button
                     onClick={() => {
-                      if (!ideaInput.trim()) return;
-                      setIdeas((prev) => [ideaInput.trim(), ...prev]);
-                      setIdeaInput("");
-                      recordAction("pioneer");
+                      setReadingStep((s) => s + 1);
+                      logsRef.current.push({ t: elapsed, type: "action", tab: "detour" });
                     }}
-                    style={{ padding: "10px 16px", background: "#f59e0b", color: "#fff", border: "none", borderRadius: 6, fontWeight: "bold", cursor: "pointer" }}
+                    style={{ padding: "8px 18px", background: "#ec4899", color: "#fff", border: "none", borderRadius: 6, fontWeight: "bold", cursor: "pointer" }}
                   >
-                    追加
+                    次の段落を読む →
                   </button>
+
+                  <span
+                    onClick={() => triggerEgg("egg_corner")}
+                    title="なんだろう？"
+                    style={{ fontSize: 18, cursor: "pointer", opacity: discoveredEggs["egg_corner"] ? 1 : 0.45 }}
+                  >
+                    {discoveredEggs["egg_corner"] ? "👾 発見！" : "🍄"}
+                  </span>
                 </div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 16 }}>
-                  {ideas.map((idea, idx) => (
-                    <span key={idx} style={{ background: "#fef3c7", color: "#92400e", padding: "6px 12px", borderRadius: 20, fontSize: 13 }}>
-                      {idea}
-                    </span>
-                  ))}
-                </div>
+
+                {Object.keys(discoveredEggs).length > 0 && (
+                  <div style={{ marginTop: 14, padding: 10, background: "#fefce8", border: "1px solid #fde047", borderRadius: 6, fontSize: 12, color: "#854d0e" }}>
+                    ✨ 寄り道ポイントを発見しました（発見数: {Object.keys(discoveredEggs).length} / 2）
+                  </div>
+                )}
               </div>
             )}
 
-            {/* タブC: 精密コード仕分け */}
-            {activeTab === "precision" && (
-              <div>
-                <h3 style={{ marginTop: 0, fontSize: 16, color: "#10b981" }}>C: 規格コードの正誤を精密に仕分けてください</h3>
-                <p style={{ fontSize: 13, color: "#64748b" }}>規則：「先頭2文字が英大文字 - 数字3桁 - 末尾1文字がA/B/C」なら正常、それ以外はエラー。</p>
-                <div style={{ marginTop: 20, textAlign: "center", padding: 24, background: "#f8fafc", borderRadius: 8 }}>
-                  <div style={{ fontSize: 28, fontFamily: "monospace", fontWeight: "bold", letterSpacing: 2, marginBottom: 16 }}>
-                    {sortCodes[sortIndex % sortCodes.length].code}
-                  </div>
-                  <div style={{ display: "flex", justifyContent: "center", gap: 12 }}>
-                    <button
-                      onClick={() => {
-                        const current = sortCodes[sortIndex % sortCodes.length];
-                        if (current.valid) setSortScore((s) => s + 1);
-                        setSortIndex((i) => i + 1);
-                        recordAction("precision");
-                      }}
-                      style={{ padding: "10px 24px", background: "#10b981", color: "#fff", border: "none", borderRadius: 6, fontWeight: "bold", cursor: "pointer" }}
-                    >
-                      正常 (OK)
-                    </button>
-                    <button
-                      onClick={() => {
-                        const current = sortCodes[sortIndex % sortCodes.length];
-                        if (!current.valid) setSortScore((s) => s + 1);
-                        setSortIndex((i) => i + 1);
-                        recordAction("precision");
-                      }}
-                      style={{ padding: "10px 24px", background: "#64748b", color: "#fff", border: "none", borderRadius: 6, fontWeight: "bold", cursor: "pointer" }}
-                    >
-                      エラー (NG)
-                    </button>
-                  </div>
-                  <div style={{ marginTop: 12, fontSize: 12, color: "#64748b" }}>
-                    処理数: {sortIndex} 件 / 正解数: {sortScore} 件
-                  </div>
+            {/* テスト3: 空白の待機画面 */}
+            {activeTab === "silence" && (
+              <div
+                onClick={() => {
+                  setSilenceClicks((c) => c + 1);
+                  logsRef.current.push({ t: elapsed, type: "silence_click", tab: "silence" });
+                }}
+                style={{
+                  textAlign: "center",
+                  padding: "48px 20px",
+                  background: "#f8fafc",
+                  borderRadius: 8,
+                  cursor: "pointer",
+                  userSelect: "none",
+                }}
+              >
+                <div style={{ fontSize: 13, color: "#94a3b8", letterSpacing: 2, marginBottom: 12 }}>
+                  - 空白の待合室 -
                 </div>
+                <p style={{ fontSize: 14, color: "#64748b", margin: 0 }}>
+                  ここにはボタンも作業もありません。ただ時間が流れています。
+                </p>
+                <div style={{ marginTop: 24, fontSize: 12, color: "#cbd5e1", fontFamily: "monospace" }}>
+                  滞在経過: {silenceWaitSec} 秒
+                </div>
+                {silenceClicks > 0 && (
+                  <div style={{ marginTop: 12, fontSize: 11, color: "#94a3b8" }}>
+                    （画面タップ検知: {silenceClicks}回）
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -470,18 +587,20 @@ export default function SanLabPrototype() {
               onClick={() => finishTest(Math.max(1, elapsed))}
               style={{ fontSize: 12, color: "#64748b", background: "none", border: "1px solid #cbd5e1", padding: "6px 12px", borderRadius: 4, cursor: "pointer" }}
             >
-              途中で切り上げて波形を見る
+              途中で切り上げて波長を見る
             </button>
           </div>
         </section>
       )}
 
-      {/* --- 3. 波形比較ダッシュボード --- */}
+      {/* --- 3. 波長比較＆相性ダッシュボード --- */}
       {phase === "result" && (
         <section>
-          {/* 自分の波形コード共有ボックス */}
+          {/* 自分の波長コード */}
           <div style={{ background: "#f1f5f9", padding: 16, borderRadius: 8, marginBottom: 24 }}>
-            <div style={{ fontSize: 13, fontWeight: "bold", marginBottom: 6 }}>あなたの波形コード（これをコピーしてLINEやDiscordで仲間に共有）</div>
+            <div style={{ fontSize: 13, fontWeight: "bold", marginBottom: 6 }}>
+              あなたの波長コード（コピーして仲間に送り、お互いのコードを重ねてみてください）
+            </div>
             <div style={{ display: "flex", gap: 8 }}>
               <input
                 readOnly
@@ -498,81 +617,100 @@ export default function SanLabPrototype() {
             {copyMessage && <div style={{ fontSize: 12, color: "#10b981", marginTop: 4 }}>{copyMessage}</div>}
           </div>
 
-          {/* 仲間のコード貼り付けフォーム */}
+          {/* 仲間のコード追加 */}
           <div style={{ display: "flex", gap: 8, marginBottom: 28 }}>
             <input
               type="text"
-              placeholder="仲間から送られた波形コードをここに貼り付けて重ねる..."
+              placeholder="仲間の波長コードをここに貼り付けて相性をチェック..."
               value={importCode}
               onChange={(e) => setImportCode(e.target.value)}
               style={{ flex: 1, padding: "10px 12px", fontSize: 13, borderRadius: 6, border: "1px solid #94a3b8" }}
             />
             <button
               onClick={handleAddPeer}
-              style={{ padding: "10px 18px", background: "#2563eb", color: "#fff", border: "none", borderRadius: 6, fontSize: 13, fontWeight: "bold", cursor: "pointer" }}
+              style={{ padding: "10px 18px", background: "#8b5cf6", color: "#fff", border: "none", borderRadius: 6, fontSize: 13, fontWeight: "bold", cursor: "pointer" }}
             >
-              波形を重ねる
+              波長を重ねる
             </button>
           </div>
 
-          {/* 波形比較リスト */}
-          <h2 style={{ fontSize: 17, marginBottom: 12 }}>行動波形比較タイムライン（{profiles.length}名）</h2>
+          {/* 波形リスト＆シンクロ判定 */}
+          <h2 style={{ fontSize: 17, marginBottom: 12 }}>波長タイムライン比較（{profiles.length}名）</h2>
           <div style={{ display: "flex", gap: 16, fontSize: 12, marginBottom: 12 }}>
-            <span style={{ color: "#3b82f6", fontWeight: "bold" }}>■ A: 構造・矛盾</span>
-            <span style={{ color: "#f59e0b", fontWeight: "bold" }}>■ B: 新規開拓</span>
-            <span style={{ color: "#10b981", fontWeight: "bold" }}>■ C: 精密仕分け</span>
+            <span style={{ color: "#8b5cf6", fontWeight: "bold" }}>■ A: 散らかった空間</span>
+            <span style={{ color: "#ec4899", fontWeight: "bold" }}>■ B: 退屈な案内文</span>
+            <span style={{ color: "#06b6d4", fontWeight: "bold" }}>■ C: 空白の待合室</span>
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            {profiles.map((p, idx) => (
-              <div key={idx} style={{ border: "1px solid #cbd5e1", borderRadius: 10, padding: 16, background: "#fff" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8 }}>
-                  <strong style={{ fontSize: 16 }}>{p.name}</strong>
-                  <span style={{ fontSize: 12, color: "#475569", background: "#f8fafc", padding: "3px 8px", borderRadius: 4 }}>
-                    {inferTendency(p)}
-                  </span>
-                </div>
-
-                {/* 10秒刻みの時系列カラーバー（波形の遷移） */}
-                <div style={{ display: "flex", height: 26, borderRadius: 4, overflow: "hidden", border: "1px solid #e2e8f0", marginBottom: 10 }}>
-                  {p.timeline.map((tid, i) => (
-                    <div
-                      key={i}
-                      title={`${(i + 1) * 10}秒時点: ${tabMeta[tid].short}`}
-                      style={{
-                        flex: 1,
-                        background: tabMeta[tid].color,
-                        borderRight: "1px solid rgba(255,255,255,0.3)",
-                      }}
-                    />
-                  ))}
-                </div>
-
-                {/* 定量テレメトリー指標 */}
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, fontSize: 12, color: "#334155", background: "#f8fafc", padding: 10, borderRadius: 6 }}>
-                  <div>
-                    <div style={{ color: "#64748b" }}>タブ切替回数</div>
-                    <strong style={{ fontSize: 15 }}>{p.switchCount} 回</strong>
-                  </div>
-                  <div>
-                    <div style={{ color: "#64748b" }}>総アクション数</div>
-                    <strong style={{ fontSize: 15 }}>{p.actionCount} 回</strong>
-                  </div>
-                  <div>
-                    <div style={{ color: "#64748b" }}>割り込み反応</div>
-                    <strong style={{ fontSize: 15 }}>
-                      {p.alertLatency !== null ? `${p.alertLatency} 秒で対応` : "完全無視"}
+          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+            {profiles.map((p, idx) => {
+              const sync = idx > 0 ? calcSyncAnalysis(profiles[0], p) : null;
+              return (
+                <div key={idx} style={{ border: "1px solid #cbd5e1", borderRadius: 10, padding: 16, background: "#fff" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8 }}>
+                    <strong style={{ fontSize: 16 }}>
+                      {p.name} {idx === 0 && <span style={{ fontSize: 12, color: "#64748b" }}>(あなた)</span>}
                     </strong>
+                    <span style={{ fontSize: 12, color: "#475569", background: "#f8fafc", padding: "3px 8px", borderRadius: 4 }}>
+                      {describeWaveType(p)}
+                    </span>
                   </div>
-                  <div>
-                    <div style={{ color: "#64748b" }}>滞在比率 (A/B/C)</div>
-                    <strong>
-                      {p.tabRatio.structure}% / {p.tabRatio.pioneer}% / {p.tabRatio.precision}%
-                    </strong>
+
+                  {/* 10秒刻みカラーバー */}
+                  <div style={{ display: "flex", height: 26, borderRadius: 4, overflow: "hidden", border: "1px solid #e2e8f0", marginBottom: 12 }}>
+                    {p.timeline.map((tid, i) => (
+                      <div
+                        key={i}
+                        title={`${(i + 1) * 10}秒時点: ${tabMeta[tid].short}`}
+                        style={{
+                          flex: 1,
+                          background: tabMeta[tid].color,
+                          borderRight: "1px solid rgba(255,255,255,0.3)",
+                        }}
+                      />
+                    ))}
                   </div>
+
+                  {/* 行動メトリクス */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, fontSize: 12, color: "#334155", background: "#f8fafc", padding: 10, borderRadius: 6 }}>
+                    <div>
+                      <div style={{ color: "#64748b" }}>15秒足止め反応</div>
+                      <strong style={{ fontSize: 14 }}>
+                        {(p.freezeClicks || 0) === 0
+                          ? "0回 (完全静観)"
+                          : `${p.freezeClicks}回連打 (${p.freezeFirstClickSec ?? 0}秒後)`}
+                      </strong>
+                    </div>
+                    <div>
+                      <div style={{ color: "#64748b" }}>空間整理回数</div>
+                      <strong style={{ fontSize: 14 }}>{p.chaosMoves} 回</strong>
+                    </div>
+                    <div>
+                      <div style={{ color: "#64748b" }}>寄り道発見</div>
+                      <strong style={{ fontSize: 14 }}>{p.eggFound} / 2 個</strong>
+                    </div>
+                    <div>
+                      <div style={{ color: "#64748b" }}>部屋移動回数</div>
+                      <strong style={{ fontSize: 14 }}>{p.switchCount} 回</strong>
+                    </div>
+                  </div>
+
+                  {/* 仲間（2人目以降）の場合、あなたとの波長シンクロ診断を表示 */}
+                  {sync && (
+                    <div style={{ marginTop: 12, padding: 12, background: "#f5f3ff", borderRadius: 8, border: "1px solid #ddd6fe" }}>
+                      <div style={{ fontSize: 14, fontWeight: "bold", color: "#5b21b6", marginBottom: 6 }}>
+                        あなたとの波長シンクロ率：{sync.score}%
+                      </div>
+                      <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: "#334155", lineHeight: 1.7 }}>
+                        {sync.notes.map((n, ni) => (
+                          <li key={ni}>{n}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div style={{ marginTop: 24 }}>
