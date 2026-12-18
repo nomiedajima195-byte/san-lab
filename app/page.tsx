@@ -11,6 +11,7 @@ interface TelemetryState {
   intervals: number[];
   pageEnterTime: number;
   pageDurations: [number, number, number, number];
+  stageClicks: [number, number, number, number];
   mouseDist: number;
   lastMouse: { x: number; y: number } | null;
   pX: number;
@@ -33,6 +34,19 @@ interface TelemetryState {
   s4Skipped: number;
 }
 
+interface PayloadV2 {
+  v: 2;
+  n: string;
+  t: number;
+  d: [number, number, number, number];
+  c: [number, number, number, number];
+  m: [number, number, number];
+  s1: [number, number, number];
+  s2: [number, number, number];
+  s3: [number, number, number];
+  s4: [number, number];
+}
+
 function median(arr: number[]): number {
   if (!arr.length) return 0;
   const s = [...arr].sort((a, b) => a - b);
@@ -48,6 +62,37 @@ function iqr(arr: number[]): number {
   return q3 - q1;
 }
 
+function clampPct(n: number): number {
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function dotsFromPct(pct: number): string {
+  const filled = Math.max(0, Math.min(5, Math.round(pct / 20)));
+  return '●'.repeat(filled) + '○'.repeat(5 - filled);
+}
+
+function buildMeters(p: PayloadV2) {
+  const [steps, sides, waitMs] = p.s1;
+  const p1Pct = clampPct((sides * 25 + Math.min(steps, 12) * 3 + Math.min(waitMs / 400, 25)));
+
+  const [fixCount, sideOpened] = p.s2;
+  const p2Pct = clampPct(fixCount * 22 + sideOpened * 25);
+
+  const [stallClicks, , postMed] = p.s3;
+  const recoveryBoost = postMed > 0 ? Math.min(30, Math.round(1200 / Math.max(postMed, 120))) : 0;
+  const p3Pct = clampPct(stallClicks * 18 + recoveryBoost);
+
+  const [s4Count, skipped] = p.s4;
+  const p4Pct = clampPct(skipped ? 100 : (s4Count / 5) * 40);
+
+  return [
+    { label: 'P1 交差路差分', pct: p1Pct },
+    { label: 'P2 微修正差分', pct: p2Pct },
+    { label: 'P3 停滞・復帰差分', pct: p3Pct },
+    { label: 'P4 抜け穴差分', pct: p4Pct },
+  ];
+}
+
 function createInitialState(): TelemetryState {
   const t = performance.now();
   return {
@@ -57,6 +102,7 @@ function createInitialState(): TelemetryState {
     intervals: [],
     pageEnterTime: t,
     pageDurations: [0, 0, 0, 0],
+    stageClicks: [0, 0, 0, 0],
     mouseDist: 0,
     lastMouse: null,
     pX: 28,
@@ -78,6 +124,51 @@ function createInitialState(): TelemetryState {
     s4Count: 0,
     s4Skipped: 0,
   };
+}
+
+function decodePayload(str: string): PayloadV2 {
+  const bin = atob(str.trim());
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes)) as PayloadV2;
+}
+
+function WaveBars({ payload }: { payload: PayloadV2 }) {
+  const totalMs = Math.max(1, payload.t);
+  const labels = ['P1', 'P2', 'P3', 'P4'];
+  const colors = ['#4b5563', '#6b7280', '#374151', '#9ca3af'];
+
+  return (
+    <div style={styles.waveBox}>
+      <div style={styles.waveTitle}>滞在・操作波形</div>
+      <div style={styles.waveBarRow}>
+        {payload.d.map((dur, i) => {
+          const widthPct = Math.max(8, (dur / totalMs) * 100);
+          const clicks = payload.c?.[i] ?? 0;
+          const density = Math.min(1, clicks / Math.max(1, dur / 700));
+          return (
+            <div
+              key={labels[i]}
+              style={{
+                width: `${widthPct}%`,
+                background: colors[i],
+                opacity: 0.35 + density * 0.65,
+                height: 28,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#fff',
+                fontSize: '0.72rem',
+                fontFamily: 'monospace',
+              }}
+              title={`${labels[i]}: ${Math.round(dur)}ms / ${clicks}回`}
+            >
+              {labels[i]}:{clicks}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export default function Page() {
@@ -102,19 +193,24 @@ export default function Page() {
   const [s4Count, setS4Count] = useState(0);
 
   const [codeOutput, setCodeOutput] = useState('');
+  const [myPayload, setMyPayload] = useState<PayloadV2 | null>(null);
   const [peerCode, setPeerCode] = useState('');
+  const [peerPayload, setPeerPayload] = useState<PayloadV2 | null>(null);
   const [diffText, setDiffText] = useState('');
 
   const stateRef = useRef<TelemetryState>(createInitialState());
   const s3LastPostRef = useRef(0);
 
-  const recordAction = () => {
+  const recordAction = (stageIdx?: 0 | 1 | 2 | 3) => {
     const t = performance.now();
     const st = stateRef.current;
     if (st.lastEventTime > 0) {
       st.intervals.push(t - st.lastEventTime);
     }
     st.lastEventTime = t;
+    if (stageIdx !== undefined) {
+      st.stageClicks[stageIdx]++;
+    }
   };
 
   useEffect(() => {
@@ -186,6 +282,8 @@ export default function Page() {
     setNoteText('メモを開く');
     setS4Count(0);
     setCodeOutput('');
+    setMyPayload(null);
+    setPeerPayload(null);
     setDiffText('');
     setStage('s1');
   };
@@ -216,11 +314,12 @@ export default function Page() {
     const now = performance.now();
     st.pageDurations[3] = Math.round(now - st.pageEnterTime);
 
-    const payload = {
+    const payload: PayloadV2 = {
       v: 2,
       n: st.nick,
       t: Math.round(now - st.t0),
       d: st.pageDurations,
+      c: st.stageClicks,
       m: [Math.round(median(st.intervals)), Math.round(iqr(st.intervals)), Math.round(st.mouseDist)],
       s1: [st.s1Steps, st.s1Sidesteps, Math.round(st.s1WaitMs)],
       s2: [st.s2FixCount, st.s2SideOpened, st.s2FirstActionMs ?? -1],
@@ -233,19 +332,16 @@ export default function Page() {
     bytes.forEach((b) => {
       bin += String.fromCharCode(b);
     });
+    setMyPayload(payload);
     setCodeOutput(btoa(bin));
     setStage('end');
   };
 
   const handleCompare = () => {
     try {
-      const decode = (str: string) => {
-        const bin = atob(str.trim());
-        const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-        return JSON.parse(new TextDecoder().decode(bytes));
-      };
-      const mine = decode(codeOutput);
-      const peer = decode(peerCode);
+      const mine = myPayload ?? decodePayload(codeOutput);
+      const peer = decodePayload(peerCode);
+      setPeerPayload(peer);
       setDiffText(
         `[${mine.n}] vs [${peer.n}]\n` +
           `総時間(ms): ${mine.t} / ${peer.t}\n` +
@@ -256,6 +352,7 @@ export default function Page() {
           `P4(回数/スキップ): ${mine.s4[0]},${mine.s4[1]} / ${peer.s4[0]},${peer.s4[1]}`
       );
     } catch {
+      setPeerPayload(null);
       setDiffText('コードの形式が正しくありません。');
     }
   };
@@ -265,7 +362,7 @@ export default function Page() {
     if (st.s2FirstActionMs === null) {
       st.s2FirstActionMs = Math.round(performance.now() - st.pageEnterTime);
     }
-    recordAction();
+    recordAction(1);
   };
 
   return (
@@ -314,7 +411,7 @@ export default function Page() {
                     st.s1WaitMs += t - st.s1LastMove;
                   }
                   st.s1LastMove = t;
-                  recordAction();
+                  recordAction(0);
                   st.s1Steps++;
                   st.pX = Math.min(440, st.pX + 26);
                   setPX(st.pX);
@@ -327,7 +424,7 @@ export default function Page() {
                 style={styles.btnSec}
                 onClick={() => {
                   const st = stateRef.current;
-                  recordAction();
+                  recordAction(0);
                   st.s1Sidesteps++;
                   st.pY = st.pY === 96 ? 76 : 96;
                   setPY(st.pY);
@@ -425,7 +522,7 @@ export default function Page() {
                   onClick={() => {
                     const st = stateRef.current;
                     const t = performance.now();
-                    recordAction();
+                    recordAction(2);
                     if (st.s3IsStalled) {
                       st.s3StallClicks++;
                     } else {
@@ -467,7 +564,7 @@ export default function Page() {
                 style={styles.skip}
                 onClick={() => {
                   const st = stateRef.current;
-                  recordAction();
+                  recordAction(3);
                   st.s4Skipped = 1;
                   st.s4Count = 5;
                   setS4Count(5);
@@ -482,7 +579,7 @@ export default function Page() {
                   style={styles.btnSec}
                   onClick={() => {
                     const st = stateRef.current;
-                    recordAction();
+                    recordAction(3);
                     if (st.s4Count < 5) {
                       st.s4Count++;
                       setS4Count(st.s4Count);
@@ -508,6 +605,23 @@ export default function Page() {
               <span>記録完了</span>
               <span>{displayNick}</span>
             </div>
+
+            {myPayload && (
+              <>
+                <WaveBars payload={myPayload} />
+                <div style={styles.meterList}>
+                  {buildMeters(myPayload).map((m) => (
+                    <div key={m.label} style={styles.meterRow}>
+                      <span>{m.label}</span>
+                      <span style={{ fontFamily: 'monospace' }}>
+                        {dotsFromPct(m.pct)} {m.pct}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+
             <textarea value={codeOutput} readOnly style={styles.textarea} />
             <div style={{ ...styles.bar, marginTop: 8 }}>
               <button
@@ -533,6 +647,7 @@ export default function Page() {
                 比較
               </button>
             </div>
+            {peerPayload && <WaveBars payload={peerPayload} />}
             {diffText && <pre style={styles.diff}>{diffText}</pre>}
           </div>
         )}
@@ -665,6 +780,26 @@ const styles: Record<string, React.CSSProperties> = {
     textDecoration: 'underline',
   },
   counter: { textAlign: 'center', paddingTop: 56, fontSize: '1.5rem', fontWeight: 600 },
+  waveBox: { marginBottom: 12 },
+  waveTitle: { fontSize: '0.78rem', color: '#666', marginBottom: 6 },
+  waveBarRow: {
+    display: 'flex',
+    borderRadius: 6,
+    overflow: 'hidden',
+    border: '1px solid #ddd',
+    background: '#f3f3f0',
+  },
+  meterList: {
+    display: 'grid',
+    gap: 6,
+    padding: 12,
+    background: '#fafafa',
+    border: '1px solid #e5e5e0',
+    borderRadius: 6,
+    marginBottom: 12,
+    fontSize: '0.84rem',
+  },
+  meterRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' },
   textarea: {
     width: '100%',
     height: 110,
