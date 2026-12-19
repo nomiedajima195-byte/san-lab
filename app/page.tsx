@@ -119,7 +119,7 @@ function FrictionMatrix({
 }
 
 function makeShuffledColors(): ColorKey[] {
-  const base: ColorKey[] = ['red', 'red', 'red', 'blue', 'blue', 'blue', 'yellow', 'yellow', 'yellow'];
+  const base: ColorKey[] = ['red', 'red', 'blue', 'blue', 'yellow', 'yellow'];
   for (let i = base.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [base[i], base[j]] = [base[j], base[i]];
@@ -132,7 +132,7 @@ export default function Page() {
   const [nick, setNick] = useState('');
   const [leftSec, setLeftSec] = useState(0);
 
-  // 獲得コイン内訳（1面:最大1, 2面:最大1, 色揃え:最大3, クイズ:最大4）
+  // 獲得コイン内訳（1面:最大1, 2面:最大1, 色揃え:最大2, クイズ:最大4）
   const [s1Coin, setS1Coin] = useState(0);
   const [s2Coin, setS2Coin] = useState(0);
   const [colorCoins, setColorCoins] = useState(0);
@@ -151,7 +151,7 @@ export default function Page() {
   const [aligned, setAligned] = useState<boolean[]>([]);
   const [opened, setOpened] = useState<boolean[]>([false, false, false, false]);
 
-  // ダミー色並べ（計測なし）
+  // ダミー色並べ（上下3個ずつ・計測なし）
   const [dots, setDots] = useState<ColorKey[]>([]);
   const [selDot, setSelDot] = useState<number | null>(null);
   const [awardedColors, setAwardedColors] = useState<Record<ColorKey, boolean>>({
@@ -274,7 +274,6 @@ export default function Page() {
     setPhase('end');
   };
 
-  // カウントダウン（slow_load は 15秒後に必ず split へ自動遷移）
   useEffect(() => {
     if (phase === 'start' || phase === 'end') return;
     const id = window.setInterval(() => {
@@ -294,7 +293,6 @@ export default function Page() {
     return () => window.clearInterval(id);
   }, [phase]);
 
-  // スローロードの進捗（15秒かけてじわじわ・たまに後退する）
   useEffect(() => {
     if (phase !== 'slow_load') return;
     const id = window.setInterval(() => {
@@ -307,7 +305,6 @@ export default function Page() {
     return () => window.clearInterval(id);
   }, [phase]);
 
-  // S1 NPC接近＆待避
   useEffect(() => {
     if (phase !== 's1') return;
     const delayMs = 5500 + Math.floor(Math.random() * 4500);
@@ -376,23 +373,28 @@ export default function Page() {
     setDots(next);
     setSelDot(null);
 
-    // 同じ色が3つ連続して並んだら、その色につき1回だけ+1コイン
-    const keys: ColorKey[] = ['red', 'blue', 'yellow'];
-    setAwardedColors((prev) => {
-      const updated = { ...prev };
-      let added = 0;
-      for (const k of keys) {
-        if (updated[k]) continue;
-        const pos = next.map((c, i) => (c === k ? i : -1)).filter((i) => i >= 0);
-        const contiguous = pos.length === 3 && pos[1] === pos[0] + 1 && pos[2] === pos[1] + 1;
-        if (contiguous) {
-          updated[k] = true;
-          added++;
-        }
+    // 上段(0..2)・下段(3..5)のどちらかで同色3つ揃ったら、その色につき1回だけ+1コイン
+    const rows: ColorKey[][] = [next.slice(0, 3), next.slice(3, 6)];
+    const matchedColors = new Set<ColorKey>();
+    for (const r of rows) {
+      if (r[0] === r[1] && r[1] === r[2]) {
+        matchedColors.add(r[0]);
       }
-      if (added > 0) setColorCoins((c) => c + added);
-      return updated;
-    });
+    }
+    if (matchedColors.size > 0) {
+      setAwardedColors((prev) => {
+        const updated = { ...prev };
+        let added = 0;
+        matchedColors.forEach((k) => {
+          if (!updated[k]) {
+            updated[k] = true;
+            added++;
+          }
+        });
+        if (added > 0) setColorCoins((c) => c + added);
+        return updated;
+      });
+    }
   };
 
   const handleAnswer = (choice: string) => {
@@ -597,8 +599,8 @@ export default function Page() {
         {phase === 'colors' && (
           <>
             {renderHud('3 / 3（色並べ）')}
-            <div style={st.hint}>赤・青・黄の〇を並べ替えて、同色を3つ連続で揃えると+1コイン</div>
-            <div style={st.dotRow}>
+            <div style={st.hint}>上下3個ずつ並べて、どちらかの段を同色3つで揃えると+1コイン</div>
+            <div style={st.dotGrid}>
               {dots.map((c, i) => (
                 <button
                   key={`${c}-${i}`}
@@ -772,7 +774,7 @@ const st: Record<string, React.CSSProperties> = {
   corner: { width: 44, height: 36, border: '1px dashed #bbb', background: '#fafafa', borderRadius: 6, cursor: 'pointer' },
   grid: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginTop: 12 },
   numCard: { padding: '14px 0', border: '1px solid #ccc', background: '#fff', borderRadius: 6, cursor: 'pointer', fontWeight: 600 },
-  dotRow: { display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 14 },
+  dotGrid: { display: 'grid', gridTemplateColumns: 'repeat(3, 38px)', gap: 12, justifyContent: 'center', marginTop: 14 },
   colorDot: { width: 38, height: 38, borderRadius: '50%', border: '1px solid #777', cursor: 'pointer' },
   errSysBox: { padding: '26px 20px', border: '1px solid #9f9f9f', borderRadius: 4, background: '#cfcfcf', textAlign: 'center', fontFamily: 'monospace' },
   errCode: { fontSize: '0.75rem', color: '#4d4d4d', marginBottom: 8 },
@@ -786,3 +788,4 @@ const st: Record<string, React.CSSProperties> = {
   mHead: { fontSize: '0.68rem', textAlign: 'center', color: '#555', padding: '4px 2px', fontWeight: 600 },
   mCell: { fontSize: '0.74rem', textAlign: 'center', padding: '8px 2px', borderRadius: 4, fontWeight: 600 },
 };
+
