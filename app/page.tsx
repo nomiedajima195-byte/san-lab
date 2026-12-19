@@ -7,7 +7,7 @@ type ColorKey = 'red' | 'blue' | 'yellow';
 type SplitMode = 'split' | 'no_split';
 
 const CORNERS = ['🍙', '🚗', '☂️', '🔑'];
-const AXES = ['テンポ', '秩序', '耐性', '分配'] as const;
+const AXES = ['協調/圧', '秩序執着', '耐性', '平等/誠実'] as const;
 const MEMORY_LABELS = ['A', 'B', 'C', 'D', 'E', 'F'] as const;
 const TIMER_SEC: Record<Exclude<Phase, 'start' | 'end'>, number> = {
   s1: 10,
@@ -63,17 +63,51 @@ interface Log {
   };
 }
 
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
 function toVec(log: Log): [number, number, number, number] {
-  const tempo = Math.min(1, log.s1[2] / 8) * 0.6 + (log.t < 45000 ? 0.4 : 0.15);
-  const order = Math.min(1, (log.s2[0] + log.s2[1]) / 14) * 0.75 + (log.s2[3] === 0 ? 0.25 : 0);
-  const stress = Math.min(1, log.s3[0] / 8) * 0.7 + (log.timeouts > 0 ? 0.3 : 0);
-  const given = log.s4.mode === 'no_split' ? 0 : log.s4.pochi + log.s4.tama;
-  const share = log.s4.pool > 0 ? Math.max(0, Math.min(1, given / log.s4.pool)) : 0;
+  // S1: 協調/圧（高いほどせっかち・クラクション圧が強い）
+  const [horns, firstHorn, steps, hornsAfterShelter] = log.s1;
+  const hornsBefore = Math.max(0, horns - hornsAfterShelter);
+  const rushScore =
+    clamp01(hornsBefore / 4) * 0.35 +
+    clamp01(hornsAfterShelter / 2) * 0.25 +
+    clamp01(steps / 10) * 0.2 +
+    (firstHorn >= 0 && firstHorn < 2500 ? 0.2 : 0.05);
+
+  // S2: 秩序執着（入替・整列・角確認・未スキップ）
+  const [swaps, realign, corners, skipped] = log.s2;
+  const orderScore =
+    clamp01((swaps * 1.2 + realign * 1.5) / 10) * 0.55 +
+    clamp01(corners / 4) * 0.2 +
+    (skipped === 0 ? 0.25 : 0);
+
+  // S3: 耐性（再試行の粘り・連打間隔の詰まり・タイムアウト耐性）
+  const [retries, , minRetryGapMs] = log.s3;
+  const gapFactor =
+    minRetryGapMs < 0 ? 0.3 : minRetryGapMs < 350 ? 0.9 : minRetryGapMs < 1000 ? 0.65 : 0.4;
+  const toleranceScore =
+    clamp01(retries / 6) * 0.45 +
+    gapFactor * 0.3 +
+    (log.timeouts <= 1 ? 0.25 : 0.1);
+
+  // S4: 平等/誠実（分配モード・渡した割合・ポチ/タマの均等度・戻し減衰）
+  const { mode, pool, pochi, tama, bias, resets } = log.s4;
+  let fairnessScore = 0;
+  if (mode === 'split' && pool > 0) {
+    const givenRatio = clamp01((pochi + tama) / pool);
+    const equality = 1 - clamp01(Math.abs(bias) / pool);
+    const resetPenalty = 1 - clamp01(resets / 6) * 0.35;
+    fairnessScore = (givenRatio * 0.55 + equality * 0.45) * resetPenalty;
+  }
+
   return [
-    Number(tempo.toFixed(2)),
-    Number(order.toFixed(2)),
-    Number(stress.toFixed(2)),
-    Number(share.toFixed(2)),
+    Number(clamp01(rushScore).toFixed(2)),
+    Number(clamp01(orderScore).toFixed(2)),
+    Number(clamp01(toleranceScore).toFixed(2)),
+    Number(clamp01(fairnessScore).toFixed(2)),
   ];
 }
 
