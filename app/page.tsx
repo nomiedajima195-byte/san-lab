@@ -2,11 +2,12 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 
-type Phase = 'start' | 's1' | 's2' | 'colors' | 'quiz' | 'slow_load' | 'split' | 'end';
+type Phase = 'start' | 's1' | 's2' | 'colors' | 'quiz' | 'memory' | 'slow_load' | 'split' | 'end';
 type ColorKey = 'red' | 'blue' | 'yellow';
 
 const CORNERS = ['🍙', '🚗', '☂️', '🔑'];
 const AXES = ['テンポ', '秩序', '耐性', '分配'] as const;
+const MEMORY_LABELS = ['A', 'B', 'C', 'D', 'E', 'F'] as const;
 
 const QUIZ = [
   { q: '1問目：カンボジアの首都は？', choices: ['プノンペン', 'バンコク'], ans: 'プノンペン' },
@@ -20,6 +21,13 @@ const COLOR_STYLE: Record<ColorKey, { bg: string; label: string }> = {
   blue: { bg: '#3b73c4', label: '青' },
   yellow: { bg: '#dfb428', label: '黄' },
 };
+
+interface MemoryCard {
+  id: number;
+  label: string;
+  flipped: boolean;
+  matched: boolean;
+}
 
 interface Log {
   n: string;
@@ -131,16 +139,26 @@ function makeShuffledColors(): ColorKey[] {
   return base;
 }
 
+function makeMemoryDeck(): MemoryCard[] {
+  const labels = [...MEMORY_LABELS, ...MEMORY_LABELS];
+  for (let i = labels.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [labels[i], labels[j]] = [labels[j], labels[i]];
+  }
+  return labels.map((label, id) => ({ id, label, flipped: false, matched: false }));
+}
+
 export default function Page() {
   const [phase, setPhase] = useState<Phase>('start');
   const [nick, setNick] = useState('');
   const [leftSec, setLeftSec] = useState(0);
 
-  // 獲得コイン内訳（1面:最大1, 2面:最大1, 色揃え:最大3, クイズ:最大4）
+  // 獲得コイン内訳
   const [s1Coin, setS1Coin] = useState(0);
   const [s2Coin, setS2Coin] = useState(0);
   const [colorCoins, setColorCoins] = useState(0);
   const [quizCoins, setQuizCoins] = useState(0);
+  const [memoryCoins, setMemoryCoins] = useState(0);
 
   // S1
   const [px, setPx] = useState(12);
@@ -167,6 +185,11 @@ export default function Page() {
   // 無意味クイズ（4問）
   const [qIdx, setQIdx] = useState(0);
   const [answered, setAnswered] = useState<(boolean | null)[]>([null, null, null, null]);
+
+  // 神経衰弱（12枚・10秒）
+  const [deck, setDeck] = useState<MemoryCard[]>([]);
+  const [flippedIds, setFlippedIds] = useState<number[]>([]);
+  const [lockMemory, setLockMemory] = useState(false);
 
   // スローな遷移ロード（15秒で自動遷移）
   const [slowPct, setSlowPct] = useState(3);
@@ -200,19 +223,24 @@ export default function Page() {
 
   phaseRef.current = phase;
 
-  const totalEarned = s1Coin + s2Coin + colorCoins + quizCoins;
+  const totalEarned = s1Coin + s2Coin + colorCoins + quizCoins + memoryCoins;
 
   const enterPhase = (next: Phase, sec = 0) => {
     phaseStartRef.current = performance.now();
+    if (next === 'memory') {
+      setDeck(makeMemoryDeck());
+      setFlippedIds([]);
+      setLockMemory(false);
+    }
     if (next === 'slow_load') {
       errStartRef.current = performance.now();
       setSlowPct(3);
       setErrPulse(false);
     }
     if (next === 'split') {
-      const pool = s1Ref.current.awarded ? 1 : 0;
+      const c1 = s1Ref.current.awarded ? 1 : 0;
       const c2 = s2Ref.current.awarded ? 1 : 0;
-      const total = pool + c2 + colorCoins + quizCoins;
+      const total = c1 + c2 + colorCoins + quizCoins + memoryCoins;
       poolRef.current = total;
       selfRef.current = total;
       pochiRef.current = 0;
@@ -235,6 +263,7 @@ export default function Page() {
     setS2Coin(0);
     setColorCoins(0);
     setQuizCoins(0);
+    setMemoryCoins(0);
     setPx(12);
     setNpcX(88);
     setNpcSheltered(false);
@@ -248,6 +277,9 @@ export default function Page() {
     setAwardedColors({ red: false, blue: false, yellow: false });
     setQIdx(0);
     setAnswered([null, null, null, null]);
+    setDeck(makeMemoryDeck());
+    setFlippedIds([]);
+    setLockMemory(false);
     setRetries(0);
     setCode('');
     setSelfLog(null);
@@ -287,7 +319,8 @@ export default function Page() {
           if (cur === 's1') enterPhase('s2', 35);
           else if (cur === 's2') enterPhase('colors', 15);
           else if (cur === 'colors') enterPhase('quiz', 30);
-          else if (cur === 'quiz') enterPhase('slow_load', 15);
+          else if (cur === 'quiz') enterPhase('memory', 10);
+          else if (cur === 'memory') enterPhase('slow_load', 15);
           else if (cur === 'slow_load') enterPhase('split', 0);
           return 0;
         }
@@ -377,7 +410,6 @@ export default function Page() {
     setDots(next);
     setSelDot(null);
 
-    // 3段（0..2, 3..5, 6..8）のいずれかで同色3つ揃ったら、その色につき1回だけ+1コイン
     const rows: ColorKey[][] = [next.slice(0, 3), next.slice(3, 6), next.slice(6, 9)];
     const matchedColors = new Set<ColorKey>();
     for (const r of rows) {
@@ -406,6 +438,43 @@ export default function Page() {
     const ok = choice === QUIZ[qIdx].ans;
     setAnswered((prev) => prev.map((v, i) => (i === qIdx ? ok : v)));
     if (ok) setQuizCoins((c) => c + 1);
+  };
+
+  const handleMemoryFlip = (cardId: number) => {
+    if (lockMemory) return;
+    const target = deck.find((c) => c.id === cardId);
+    if (!target || target.flipped || target.matched) return;
+
+    const nextDeck = deck.map((c) => (c.id === cardId ? { ...c, flipped: true } : c));
+    const nextFlipped = [...flippedIds, cardId];
+    setDeck(nextDeck);
+    setFlippedIds(nextFlipped);
+
+    if (nextFlipped.length === 2) {
+      const [firstId, secondId] = nextFlipped;
+      const first = nextDeck.find((c) => c.id === firstId);
+      const second = nextDeck.find((c) => c.id === secondId);
+      if (first && second && first.label === second.label) {
+        setDeck(
+          nextDeck.map((c) =>
+            c.id === firstId || c.id === secondId ? { ...c, matched: true } : c
+          )
+        );
+        setMemoryCoins((m) => m + 1);
+        setFlippedIds([]);
+      } else {
+        setLockMemory(true);
+        window.setTimeout(() => {
+          setDeck((prev) =>
+            prev.map((c) =>
+              c.id === firstId || c.id === secondId ? { ...c, flipped: false } : c
+            )
+          );
+          setFlippedIds([]);
+          setLockMemory(false);
+        }, 450);
+      }
+    }
   };
 
   const alloc = (target: 'pochi' | 'tama') => {
@@ -646,10 +715,41 @@ export default function Page() {
                   次の問題
                 </button>
               ) : (
-                <button style={st.btnDark} onClick={() => enterPhase('slow_load', 15)}>
+                <button style={st.btnDark} onClick={() => enterPhase('memory', 10)}>
                   次へ
                 </button>
               )}
+            </div>
+          </>
+        )}
+
+        {phase === 'memory' && (
+          <>
+            {renderHud('神経衰弱（12枚・10秒）')}
+            <div style={st.hint}>同じ文字（A〜F）を揃えると+1コイン</div>
+            <div style={st.memGrid}>
+              {deck.map((c) => {
+                const open = c.flipped || c.matched;
+                return (
+                  <button
+                    key={c.id}
+                    onClick={() => handleMemoryFlip(c.id)}
+                    style={{
+                      ...st.memCard,
+                      background: c.matched ? '#e8f0e8' : open ? '#fff' : '#2f2f2f',
+                      color: open ? '#111' : '#2f2f2f',
+                      borderColor: c.matched ? '#6b9e6b' : '#999',
+                    }}
+                  >
+                    {open ? c.label : '?'}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={st.row}>
+              <button style={st.btnDark} onClick={() => enterPhase('slow_load', 15)}>
+                次へ
+              </button>
             </div>
           </>
         )}
@@ -780,6 +880,8 @@ const st: Record<string, React.CSSProperties> = {
   numCard: { padding: '14px 0', border: '1px solid #ccc', background: '#fff', borderRadius: 6, cursor: 'pointer', fontWeight: 600 },
   dotGrid: { display: 'grid', gridTemplateColumns: 'repeat(3, 38px)', gap: 12, justifyContent: 'center', marginTop: 14 },
   colorDot: { width: 38, height: 38, borderRadius: '50%', border: '1px solid #777', cursor: 'pointer' },
+  memGrid: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginTop: 12 },
+  memCard: { padding: '16px 0', border: '1px solid #999', borderRadius: 6, cursor: 'pointer', fontWeight: 700, fontSize: '1.05rem' },
   errSysBox: { padding: '26px 20px', border: '1px solid #9f9f9f', borderRadius: 4, background: '#cfcfcf', textAlign: 'center', fontFamily: 'monospace' },
   errCode: { fontSize: '0.75rem', color: '#4d4d4d', marginBottom: 8 },
   errMsg: { margin: '0 0 10px', fontSize: '0.92rem', color: '#222' },
