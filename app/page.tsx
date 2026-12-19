@@ -5,20 +5,107 @@ import React, { useEffect, useRef, useState } from 'react';
 type Phase = 'start' | 's1' | 's2' | 's3' | 's4' | 'end';
 
 const CORNERS = ['🍙', '🚗', '☂️', '🔑'];
+const AXES = ['テンポ', '秩序', '耐性', '分配'] as const;
 
 interface Log {
   n: string;
   t: number;
+  coins: number;
   s1: [number, number, number]; // [hornCount, hornFirstMs, steps]
   s2: [number, number, number]; // [realignCount, cornerOpens, skipped]
   s3: [number, number]; // [reloadClicks, stayMs]
   s4: [number, number, number]; // [selfCoins, pACoins, pBCoins]
 }
 
+function toVec(log: Log): [number, number, number, number] {
+  const tempo = Math.min(1, log.s1[0] / 8) * 0.6 + (log.t < 55000 ? 0.4 : 0.15);
+  const order = Math.min(1, log.s2[0] / 12) * 0.75 + (log.s2[2] === 0 ? 0.25 : 0);
+  const stress = Math.min(1, log.s3[0] / 10) * 0.7 + (log.s1[1] >= 0 && log.s1[1] < 4000 ? 0.3 : 0);
+  const share = Math.max(0, Math.min(1, (9 - log.s4[0]) / 6));
+  return [
+    Number(tempo.toFixed(2)),
+    Number(order.toFixed(2)),
+    Number(stress.toFixed(2)),
+    Number(share.toFixed(2)),
+  ];
+}
+
+function Waveform({ a, b }: { a: [number, number, number, number]; b?: [number, number, number, number] }) {
+  const pts = (v: number[]) =>
+    v.map((val, i) => `${40 + i * 110},${110 - val * 85}`).join(' ');
+  return (
+    <div style={st.vizBox}>
+      <div style={st.vizTitle}>摩擦波形（4軸）</div>
+      <svg viewBox="0 0 410 130" style={{ width: '100%', height: 120 }}>
+        {[0, 0.5, 1].map((g) => (
+          <line
+            key={g}
+            x1={25}
+            x2={395}
+            y1={110 - g * 85}
+            y2={110 - g * 85}
+            stroke="#e5e5e5"
+            strokeDasharray="3 3"
+          />
+        ))}
+        {b && <polyline fill="none" stroke="#999" strokeWidth="2" strokeDasharray="4 3" points={pts(b)} />}
+        <polyline fill="none" stroke="#111" strokeWidth="2.5" points={pts(a)} />
+        {AXES.map((label, i) => (
+          <text key={label} x={40 + i * 110} y={126} fontSize="11" textAnchor="middle" fill="#555">
+            {label}
+          </text>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
+function FrictionMatrix({
+  a,
+  b,
+}: {
+  a: [number, number, number, number];
+  b: [number, number, number, number];
+}) {
+  return (
+    <div style={st.vizBox}>
+      <div style={st.vizTitle}>摩擦マトリクス（|A - B| 推定）</div>
+      <div style={st.matrixGrid}>
+        <div style={st.mHead} />
+        {AXES.map((ax) => (
+          <div key={ax} style={st.mHead}>
+            {ax}
+          </div>
+        ))}
+        {AXES.map((rowLabel, r) => (
+          <React.Fragment key={rowLabel}>
+            <div style={st.mHead}>{rowLabel}</div>
+            {AXES.map((colLabel, c) => {
+              const diff = r === c ? Math.abs(a[r] - b[c]) : (Math.abs(a[r] - b[c]) + Math.abs(a[c] - b[r])) / 2;
+              const level = Math.min(1, diff);
+              const bg = `rgba(180, 35, 24, ${0.08 + level * 0.62})`;
+              return (
+                <div
+                  key={`${rowLabel}-${colLabel}`}
+                  style={{ ...st.mCell, background: bg, color: level > 0.55 ? '#fff' : '#222' }}
+                  title={`${rowLabel} vs ${colLabel}: ${diff.toFixed(2)}`}
+                >
+                  {diff.toFixed(1)}
+                </div>
+              );
+            })}
+          </React.Fragment>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export default function Page() {
   const [phase, setPhase] = useState<Phase>('start');
   const [nick, setNick] = useState('');
   const [leftSec, setLeftSec] = useState(0);
+  const [coins, setCoins] = useState(0);
 
   // S1
   const [px, setPx] = useState(12);
@@ -41,15 +128,36 @@ export default function Page() {
   const [pBCoins, setPBCoins] = useState(0);
 
   // End
+  const [selfLog, setSelfLog] = useState<Log | null>(null);
+  const [peerLog, setPeerLog] = useState<Log | null>(null);
   const [code, setCode] = useState('');
   const [peerCode, setPeerCode] = useState('');
   const [compareOut, setCompareOut] = useState('');
 
   const t0Ref = useRef(0);
   const phaseStartRef = useRef(0);
-  const s1Ref = useRef({ horns: 0, firstHorn: -1, steps: 0 });
-  const s2Ref = useRef({ realign: 0, corners: 0, skipped: 0 });
-  const s3Ref = useRef({ reloads: 0 });
+  const phaseRef = useRef<Phase>('start');
+  const coinsRef = useRef(0);
+  const selfCoinsRef = useRef(9);
+  const pACoinsRef = useRef(0);
+  const pBCoinsRef = useRef(0);
+  const s1Ref = useRef({ horns: 0, firstHorn: -1, steps: 0, awarded: false });
+  const s2Ref = useRef({ realign: 0, corners: 0, skipped: 0, awarded: false });
+  const s3Ref = useRef({ reloads: 0, awarded: false });
+
+  phaseRef.current = phase;
+  coinsRef.current = coins;
+  selfCoinsRef.current = selfCoins;
+  pACoinsRef.current = pACoins;
+  pBCoinsRef.current = pBCoins;
+
+  const addCoins = (delta: number) => {
+    setCoins((prev) => {
+      const next = prev + delta;
+      coinsRef.current = next;
+      return next;
+    });
+  };
 
   const startPhase = (next: Phase, sec: number) => {
     phaseStartRef.current = performance.now();
@@ -60,9 +168,11 @@ export default function Page() {
   const handleStart = () => {
     const t = performance.now();
     t0Ref.current = t;
-    s1Ref.current = { horns: 0, firstHorn: -1, steps: 0 };
-    s2Ref.current = { realign: 0, corners: 0, skipped: 0 };
-    s3Ref.current = { reloads: 0 };
+    s1Ref.current = { horns: 0, firstHorn: -1, steps: 0, awarded: false };
+    s2Ref.current = { realign: 0, corners: 0, skipped: 0, awarded: false };
+    s3Ref.current = { reloads: 0, awarded: false };
+    setCoins(0);
+    coinsRef.current = 0;
     setPx(12);
     setNpcX(88);
     setNpcSheltered(false);
@@ -74,16 +184,23 @@ export default function Page() {
     setSelfCoins(9);
     setPACoins(0);
     setPBCoins(0);
+    selfCoinsRef.current = 9;
+    pACoinsRef.current = 0;
+    pBCoinsRef.current = 0;
     setCode('');
+    setSelfLog(null);
+    setPeerLog(null);
     setCompareOut('');
     startPhase('s1', 25);
   };
 
   const finishAndEncode = (finalSelf: number, finalA: number, finalB: number) => {
     const stayS3 = Math.round(performance.now() - phaseStartRef.current);
+    const totalCoins = coinsRef.current + finalSelf;
     const log: Log = {
       n: (nick.trim() || '名無し').slice(0, 16),
       t: Math.round(performance.now() - t0Ref.current),
+      coins: totalCoins,
       s1: [s1Ref.current.horns, s1Ref.current.firstHorn, s1Ref.current.steps],
       s2: [s2Ref.current.realign, s2Ref.current.corners, s2Ref.current.skipped],
       s3: [s3Ref.current.reloads, stayS3],
@@ -92,29 +209,36 @@ export default function Page() {
     const bytes = new TextEncoder().encode(JSON.stringify(log));
     let bin = '';
     bytes.forEach((b) => (bin += String.fromCharCode(b)));
+    setSelfLog(log);
     setCode(btoa(bin));
     setPhase('end');
   };
 
-  // Countdown timer
   useEffect(() => {
     if (phase === 'start' || phase === 'end') return;
     const id = window.setInterval(() => {
       setLeftSec((prev) => {
         if (prev <= 1) {
-          if (phase === 's1') startPhase('s2', 30);
-          else if (phase === 's2') startPhase('s3', 20);
-          else if (phase === 's3') startPhase('s4', 25);
-          else if (phase === 's4') finishAndEncode(selfCoins, pACoins, pBCoins);
+          const cur = phaseRef.current;
+          if (cur === 's1') startPhase('s2', 30);
+          else if (cur === 's2') startPhase('s3', 20);
+          else if (cur === 's3') {
+            if (!s3Ref.current.awarded) {
+              s3Ref.current.awarded = true;
+              addCoins(1);
+            }
+            startPhase('s4', 25);
+          } else if (cur === 's4') {
+            finishAndEncode(selfCoinsRef.current, pACoinsRef.current, pBCoinsRef.current);
+          }
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(id);
-  });
+  }, [phase]);
 
-  // S1 NPC approach & delayed shelter
   useEffect(() => {
     if (phase !== 's1') return;
     const delayMs = 5500 + Math.floor(Math.random() * 4500);
@@ -153,25 +277,35 @@ export default function Page() {
         const u8 = Uint8Array.from(bin, (c) => c.charCodeAt(0));
         return JSON.parse(new TextDecoder().decode(u8));
       };
-      const a = dec(code);
+      const a = selfLog ?? dec(code);
       const b = dec(peerCode);
-      const speedGap = Math.abs(a.t - b.t) > 25000 ? '高' : '低';
-      const orderGap = Math.abs(a.s2[0] - b.s2[0]) >= 4 ? '高' : '低';
-      const shareGap = Math.abs(a.s4[0] - b.s4[0]) >= 4 ? '高' : '低';
+      setPeerLog(b);
+      const va = toVec(a);
+      const vb = toVec(b);
+      const maxGap = Math.max(...va.map((v, i) => Math.abs(v - vb[i])));
+      const risk = maxGap >= 0.55 ? '高（要スクリーニング）' : maxGap >= 0.3 ? '中（条件付き）' : '低';
       setCompareOut(
-        `${a.n} (${a.t}ms) vs ${b.n} (${b.t}ms)\n` +
-          `S1 クラクション: ${a.s1[0]} / ${b.s1[0]}  S2 整列: ${a.s2[0]} / ${b.s2[0]} (角:${a.s2[1]}/${b.s2[1]})\n` +
-          `S3 リロード: ${a.s3[0]} / ${b.s3[0]}  S4 自己留保: ${a.s4[0]} / ${b.s4[0]}\n` +
-          `摩擦推定 → ペース:${speedGap} / 整列:${orderGap} / 分配:${shareGap}`
+        `${a.n} (${a.coins}🪙) vs ${b.n} (${b.coins}🪙)\n` +
+          `摩擦推定: ${risk}  |  S1クラクション:${a.s1[0]}/${b.s1[0]}  S2整列:${a.s2[0]}/${b.s2[0]}  S3◎:${a.s3[0]}/${b.s3[0]}  S4残:${a.s4[0]}/${b.s4[0]}`
       );
     } catch {
       setCompareOut('コードが不正です');
     }
   };
 
+  const renderHud = (stepLabel: string) => (
+    <div style={st.top}>
+      <span>{stepLabel}</span>
+      <div style={st.hudRight}>
+        <span>{leftSec}s</span>
+        <span style={st.coinBadge}>🪙 {coins + (phase === 's4' ? selfCoins : 0)}</span>
+      </div>
+    </div>
+  );
+
   return (
     <main style={st.wrap}>
-      <div style={st.card}>
+      <div style={phase === 's3' ? { ...st.card, ...st.errCard } : st.card}>
         {phase === 'start' && (
           <>
             <h1 style={st.h1}>SAN世界一つまらないゲーム</h1>
@@ -193,11 +327,18 @@ export default function Page() {
 
         {phase === 's1' && (
           <>
-            <div style={st.top}><span>1 / 4</span><span>{leftSec}s</span></div>
+            {renderHud('1 / 4')}
             <div style={st.road}>
               <div style={st.shelter}>待避所 {npcSheltered ? '●' : ''}</div>
               <div style={{ ...st.dot, left: `${px}%`, background: '#222' }} />
-              <div style={{ ...st.dot, left: `${npcSheltered ? 58 : npcX}%`, top: npcSheltered ? 12 : 52, background: '#999' }} />
+              <div
+                style={{
+                  ...st.dot,
+                  left: `${npcSheltered ? 58 : npcX}%`,
+                  top: npcSheltered ? 12 : 52,
+                  background: '#999',
+                }}
+              />
               <div style={st.coin}>{gotCoin ? '✓' : '🪙'}</div>
             </div>
             <div style={st.row}>
@@ -207,7 +348,11 @@ export default function Page() {
                   s1Ref.current.steps++;
                   setPx((x) => {
                     const nx = Math.min(88, x + 8);
-                    if (nx >= 84) setGotCoin(true);
+                    if (nx >= 84 && !s1Ref.current.awarded) {
+                      s1Ref.current.awarded = true;
+                      setGotCoin(true);
+                      addCoins(1);
+                    }
                     return nx;
                   });
                 }}
@@ -227,14 +372,16 @@ export default function Page() {
               >
                 {hornFlash ? 'プーッ！' : 'クラクション'}
               </button>
-              <button style={st.btnDark} onClick={() => startPhase('s2', 30)}>次へ</button>
+              <button style={st.btnDark} onClick={() => startPhase('s2', 30)}>
+                次へ
+              </button>
             </div>
           </>
         )}
 
         {phase === 's2' && (
           <>
-            <div style={st.top}><span>2 / 4</span><span>{leftSec}s</span></div>
+            {renderHud('2 / 4')}
             <div style={st.row}>
               {CORNERS.map((ic, i) => (
                 <button
@@ -262,6 +409,10 @@ export default function Page() {
                   }}
                   onClick={() => {
                     s2Ref.current.realign++;
+                    if (!s2Ref.current.awarded) {
+                      s2Ref.current.awarded = true;
+                      addCoins(1);
+                    }
                     setAligned((a) => a.map((v, idx) => (idx === i ? !v : v)));
                   }}
                 >
@@ -279,40 +430,63 @@ export default function Page() {
               >
                 スキップ
               </button>
-              <button style={st.btnDark} onClick={() => startPhase('s3', 20)}>次へ</button>
+              <button style={st.btnDark} onClick={() => startPhase('s3', 20)}>
+                次へ
+              </button>
             </div>
           </>
         )}
 
         {phase === 's3' && (
           <>
-            <div style={st.top}><span>3 / 4</span><span>{leftSec}s</span></div>
-            <div style={st.errBox}>
-              <p style={st.p}>正しく読み込めませんでした。</p>
+            {renderHud('3 / 4')}
+            <div style={st.errSysBox}>
+              <div style={st.errCode}>ERR_LOAD_TIMEOUT // 0x0000003A</div>
+              <p style={st.errMsg}>正しく読み込めませんでした。</p>
               <button
-                style={st.btn}
+                aria-label="retry"
+                style={st.circleBtn}
                 onClick={() => {
                   s3Ref.current.reloads++;
                   setReloads((r) => r + 1);
                 }}
               >
-                リロード ({reloads})
+                ◎
               </button>
             </div>
             <div style={st.row}>
-              <button style={st.btnDark} onClick={() => startPhase('s4', 25)}>次へ</button>
+              <button
+                style={st.btnDark}
+                onClick={() => {
+                  if (!s3Ref.current.awarded) {
+                    s3Ref.current.awarded = true;
+                    addCoins(1);
+                  }
+                  startPhase('s4', 25);
+                }}
+              >
+                次へ
+              </button>
             </div>
           </>
         )}
 
         {phase === 's4' && (
           <>
-            <div style={st.top}><span>4 / 4</span><span>{leftSec}s</span></div>
-            <p style={st.p}>手元: 🪙 {selfCoins} / 相手A: {pACoins} / 相手B: {pBCoins}</p>
+            {renderHud('4 / 4')}
+            <p style={st.p}>
+              手元: 🪙 {selfCoins} / 相手A: {pACoins} / 相手B: {pBCoins}
+            </p>
             <div style={st.row}>
-              <button style={st.btn} onClick={() => allocCoin('A')}>相手Aに1枚</button>
-              <button style={st.btn} onClick={() => allocCoin('B')}>相手Bに1枚</button>
-              <button style={st.btn} onClick={resetSplit}>戻す</button>
+              <button style={st.btn} onClick={() => allocCoin('A')}>
+                相手Aに1枚
+              </button>
+              <button style={st.btn} onClick={() => allocCoin('B')}>
+                相手Bに1枚
+              </button>
+              <button style={st.btn} onClick={resetSplit}>
+                戻す
+              </button>
             </div>
             <div style={st.row}>
               <button style={st.btnDark} onClick={() => finishAndEncode(selfCoins, pACoins, pBCoins)}>
@@ -324,10 +498,20 @@ export default function Page() {
 
         {phase === 'end' && (
           <>
+            {selfLog && (
+              <>
+                <Waveform a={toVec(selfLog)} b={peerLog ? toVec(peerLog) : undefined} />
+                {peerLog && <FrictionMatrix a={toVec(selfLog)} b={toVec(peerLog)} />}
+              </>
+            )}
             <textarea value={code} readOnly style={st.ta} />
             <div style={st.row}>
-              <button style={st.btn} onClick={() => navigator.clipboard?.writeText(code)}>コピー</button>
-              <button style={st.btn} onClick={() => setPhase('start')}>最初へ</button>
+              <button style={st.btn} onClick={() => navigator.clipboard?.writeText(code)}>
+                コピー
+              </button>
+              <button style={st.btn} onClick={() => setPhase('start')}>
+                最初へ
+              </button>
             </div>
             <div style={st.row}>
               <input
@@ -336,7 +520,9 @@ export default function Page() {
                 placeholder="相手のコード"
                 style={st.input}
               />
-              <button style={st.btn} onClick={handleCompare}>比較</button>
+              <button style={st.btn} onClick={handleCompare}>
+                比較
+              </button>
             </div>
             {compareOut && <pre style={st.pre}>{compareOut}</pre>}
           </>
@@ -348,14 +534,17 @@ export default function Page() {
 
 const st: Record<string, React.CSSProperties> = {
   wrap: { minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 16, background: '#f5f5f3' },
-  card: { width: '100%', maxWidth: 520, background: '#fff', border: '1px solid #ddd', borderRadius: 10, padding: 24 },
+  card: { width: '100%', maxWidth: 540, background: '#fff', border: '1px solid #ddd', borderRadius: 10, padding: 24 },
+  errCard: { background: '#d9d9d9', borderColor: '#b5b5b5', color: '#2b2b2b' },
   h1: { fontSize: '1.25rem', margin: '0 0 14px' },
   p: { margin: '0 0 8px', fontSize: '0.95rem' },
   col: { display: 'flex', flexDirection: 'column', gap: 10, marginTop: 16 },
   row: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 12 },
-  top: { display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', color: '#777', marginBottom: 10 },
-  input: { flex: 1, padding: 10, border: '1px solid #ccc', borderRadius: 6 },
-  btn: { padding: '9px 14px', border: '1px solid #ccc', background: '#fff', borderRadius: 6, cursor: 'pointer' },
+  top: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.8rem', color: '#555', marginBottom: 10 },
+  hudRight: { display: 'flex', alignItems: 'center', gap: 8 },
+  coinBadge: { background: '#efefef', border: '1px solid #d4d4d4', borderRadius: 999, padding: '2px 8px', fontWeight: 600, color: '#222' },
+  input: { flex: 1, padding: 10, border: '1px solid #ccc', borderRadius: 6, background: '#fff' },
+  btn: { padding: '9px 14px', border: '1px solid #bbb', background: '#fff', borderRadius: 6, cursor: 'pointer', color: '#222' },
   btnDark: { padding: '9px 14px', border: '1px solid #222', background: '#222', color: '#fff', borderRadius: 6, cursor: 'pointer' },
   road: { position: 'relative', height: 110, border: '1px solid #ddd', borderRadius: 8, background: '#fafafa' },
   shelter: { position: 'absolute', left: '54%', top: 2, fontSize: '0.72rem', color: '#666' },
@@ -364,7 +553,16 @@ const st: Record<string, React.CSSProperties> = {
   corner: { width: 44, height: 36, border: '1px dashed #bbb', background: '#fafafa', borderRadius: 6, cursor: 'pointer' },
   grid: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginTop: 12 },
   numCard: { padding: '14px 0', border: '1px solid #ccc', background: '#fff', borderRadius: 6, cursor: 'pointer', fontWeight: 600 },
-  errBox: { padding: 28, border: '1px solid #e2e2e2', borderRadius: 8, background: '#fafafa', textAlign: 'center' },
-  ta: { width: '100%', height: 84, fontFamily: 'monospace', fontSize: '0.78rem', padding: 8, border: '1px solid #ccc', borderRadius: 6 },
+  errSysBox: { padding: '32px 20px', border: '1px solid #9f9f9f', borderRadius: 4, background: '#cfcfcf', textAlign: 'center', fontFamily: 'monospace' },
+  errCode: { fontSize: '0.75rem', color: '#4d4d4d', marginBottom: 8 },
+  errMsg: { margin: '0 0 18px', fontSize: '0.92rem', color: '#222' },
+  circleBtn: { width: 52, height: 52, borderRadius: '50%', border: '1px solid #777', background: '#e5e5e5', color: '#111', fontSize: '1.4rem', cursor: 'pointer' },
+  ta: { width: '100%', height: 76, fontFamily: 'monospace', fontSize: '0.78rem', padding: 8, border: '1px solid #ccc', borderRadius: 6, marginTop: 12 },
   pre: { marginTop: 10, padding: 10, background: '#fafafa', border: '1px solid #ddd', borderRadius: 6, fontSize: '0.8rem', whiteSpace: 'pre-wrap' },
+  vizBox: { border: '1px solid #e2e2e2', borderRadius: 8, padding: 10, background: '#fafafa', marginTop: 10 },
+  vizTitle: { fontSize: '0.78rem', fontWeight: 600, color: '#444', marginBottom: 4 },
+  matrixGrid: { display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 3, marginTop: 6 },
+  mHead: { fontSize: '0.68rem', textAlign: 'center', color: '#555', padding: '4px 2px', fontWeight: 600 },
+  mCell: { fontSize: '0.74rem', textAlign: 'center', padding: '8px 2px', borderRadius: 4, fontWeight: 600 },
 };
+
