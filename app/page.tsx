@@ -150,7 +150,7 @@ function Waveform({ a, b }: { a: Vec5; b?: Vec5 }) {
 function FrictionMatrix({ a, b }: { a: Vec5; b: Vec5 }) {
   return (
     <div style={st.vizBox}>
-      <div style={st.vizTitle}>摩擦マトリクス（|A - B| 推定・5軸）</div>
+      <div style={st.vizTitle}>摩擦マトリクス（同軸の高低差 |A - B|・5軸）</div>
       <div style={st.matrixGrid}>
         <div style={st.mHead} />
         {AXES.map((ax) => (
@@ -162,17 +162,25 @@ function FrictionMatrix({ a, b }: { a: Vec5; b: Vec5 }) {
           <React.Fragment key={rowLabel}>
             <div style={st.mHead}>{rowLabel}</div>
             {AXES.map((colLabel, c) => {
-              const diff =
-                r === c
-                  ? Math.abs(a[r] - b[c])
-                  : (Math.abs(a[r] - b[c]) + Math.abs(a[c] - b[r])) / 2;
+              if (r !== c) {
+                return (
+                  <div
+                    key={`${rowLabel}-${colLabel}`}
+                    style={{ ...st.mCell, background: '#f2f2f0', color: '#aaa' }}
+                    title={`${rowLabel} vs ${colLabel}: 同軸比較外`}
+                  >
+                    —
+                  </div>
+                );
+              }
+              const diff = Math.abs(a[r] - b[c]);
               const level = Math.min(1, diff);
               const bg = `rgba(180, 35, 24, ${0.08 + level * 0.62})`;
               return (
                 <div
                   key={`${rowLabel}-${colLabel}`}
                   style={{ ...st.mCell, background: bg, color: level > 0.55 ? '#fff' : '#222' }}
-                  title={`${rowLabel} vs ${colLabel}: ${diff.toFixed(2)}`}
+                  title={`${rowLabel}: A=${a[r].toFixed(2)} / B=${b[c].toFixed(2)} / 差=${diff.toFixed(2)}`}
                 >
                   {diff.toFixed(1)}
                 </div>
