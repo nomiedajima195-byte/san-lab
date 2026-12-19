@@ -6,17 +6,17 @@ type Phase = 'start' | 's1' | 's2' | 'colors' | 'quiz' | 'memory' | 'slow_load' 
 type ColorKey = 'red' | 'blue' | 'yellow';
 type SplitMode = 'split' | 'no_split';
 
-const CORNERS = ['🍙', '🚗', '☂️', '🔑'];
-const AXES = ['協調/圧', '秩序執着', '耐性', '平等/誠実'] as const;
+const CORNERS = ['🍙', '🚗', '☂️', '🔑'] as const;
+const AXES = ['協調/圧', '秩序執着', '耐性', '平等/誠実', '開放性'] as const;
 const MEMORY_LABELS = ['A', 'B', 'C', 'D', 'E', 'F'] as const;
 const TIMER_SEC: Record<Exclude<Phase, 'start' | 'end'>, number> = {
-  s1: 10,
-  s2: 10,
-  colors: 10,
-  quiz: 10,
-  memory: 10,
-  slow_load: 10,
-  split: 10,
+  s1: 15,
+  s2: 15,
+  colors: 15,
+  quiz: 15,
+  memory: 15,
+  slow_load: 15,
+  split: 15,
 };
 
 const QUIZ = [
@@ -39,8 +39,10 @@ interface MemoryCard {
   matched: boolean;
 }
 
+type Vec5 = [number, number, number, number, number];
+
 interface Log {
-  v: 4;
+  v: 5;
   n: string;
   t: number;
   coins: number;
@@ -67,8 +69,8 @@ function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
 }
 
-function toVec(log: Log): [number, number, number, number] {
-  // S1: 協調/圧（高いほどせっかち・クラクション圧が強い）
+function toVec(log: Log): Vec5 {
+  // 1. 協調/圧（高いほどせっかち・クラクション圧が強い）
   const [horns, firstHorn, steps, hornsAfterShelter] = log.s1;
   const hornsBefore = Math.max(0, horns - hornsAfterShelter);
   const rushScore =
@@ -77,14 +79,13 @@ function toVec(log: Log): [number, number, number, number] {
     clamp01(steps / 10) * 0.2 +
     (firstHorn >= 0 && firstHorn < 2500 ? 0.2 : 0.05);
 
-  // S2: 秩序執着（入替・整列・角確認・未スキップ）
+  // 2. 秩序執着（入替・整列・未スキップ）
   const [swaps, realign, corners, skipped] = log.s2;
   const orderScore =
-    clamp01((swaps * 1.2 + realign * 1.5) / 10) * 0.55 +
-    clamp01(corners / 4) * 0.2 +
-    (skipped === 0 ? 0.25 : 0);
+    clamp01((swaps * 1.2 + realign * 1.5) / 10) * 0.65 +
+    (skipped === 0 ? 0.35 : 0);
 
-  // S3: 耐性（再試行の粘り・連打間隔の詰まり・タイムアウト耐性）
+  // 3. 耐性（再試行の粘り・連打間隔の詰まり・タイムアウト耐性）
   const [retries, , minRetryGapMs] = log.s3;
   const gapFactor =
     minRetryGapMs < 0 ? 0.3 : minRetryGapMs < 350 ? 0.9 : minRetryGapMs < 1000 ? 0.65 : 0.4;
@@ -93,7 +94,7 @@ function toVec(log: Log): [number, number, number, number] {
     gapFactor * 0.3 +
     (log.timeouts <= 1 ? 0.25 : 0.1);
 
-  // S4: 平等/誠実（分配モード・渡した割合・ポチ/タマの均等度・戻し減衰）
+  // 4. 平等/誠実（分配モード・渡した割合・ポチ/タマの均等度・戻し減衰）
   const { mode, pool, pochi, tama, bias, resets } = log.s4;
   let fairnessScore = 0;
   if (mode === 'split' && pool > 0) {
@@ -103,25 +104,31 @@ function toVec(log: Log): [number, number, number, number] {
     fairnessScore = (givenRatio * 0.55 + equality * 0.45) * resetPenalty;
   }
 
+  // 5. 開放性（四隅の絵柄カードめくり枚数＋探索の広がり）
+  const explorationBonus = clamp01((swaps + realign) / 12) * 0.2;
+  const opennessScore = clamp01(corners / 4) * 0.8 + explorationBonus;
+
   return [
     Number(clamp01(rushScore).toFixed(2)),
     Number(clamp01(orderScore).toFixed(2)),
     Number(clamp01(toleranceScore).toFixed(2)),
     Number(clamp01(fairnessScore).toFixed(2)),
+    Number(clamp01(opennessScore).toFixed(2)),
   ];
 }
 
-function Waveform({ a, b }: { a: [number, number, number, number]; b?: [number, number, number, number] }) {
-  const pts = (v: number[]) => v.map((val, i) => `${40 + i * 110},${110 - val * 85}`).join(' ');
+function Waveform({ a, b }: { a: Vec5; b?: Vec5 }) {
+  const xAt = (i: number) => 35 + i * 88;
+  const pts = (v: Vec5) => v.map((val, i) => `${xAt(i)},${110 - val * 85}`).join(' ');
   return (
     <div style={st.vizBox}>
-      <div style={st.vizTitle}>摩擦波形（4軸）</div>
-      <svg viewBox="0 0 410 130" style={{ width: '100%', height: 120 }}>
+      <div style={st.vizTitle}>摩擦波形（5軸）</div>
+      <svg viewBox="0 0 435 130" style={{ width: '100%', height: 124 }}>
         {[0, 0.5, 1].map((g) => (
           <line
             key={g}
-            x1={25}
-            x2={395}
+            x1={20}
+            x2={415}
             y1={110 - g * 85}
             y2={110 - g * 85}
             stroke="#e5e5e5"
@@ -131,7 +138,7 @@ function Waveform({ a, b }: { a: [number, number, number, number]; b?: [number, 
         {b && <polyline fill="none" stroke="#999" strokeWidth="2" strokeDasharray="4 3" points={pts(b)} />}
         <polyline fill="none" stroke="#111" strokeWidth="2.5" points={pts(a)} />
         {AXES.map((label, i) => (
-          <text key={label} x={40 + i * 110} y={126} fontSize="11" textAnchor="middle" fill="#555">
+          <text key={label} x={xAt(i)} y={126} fontSize="10.5" textAnchor="middle" fill="#555">
             {label}
           </text>
         ))}
@@ -140,16 +147,10 @@ function Waveform({ a, b }: { a: [number, number, number, number]; b?: [number, 
   );
 }
 
-function FrictionMatrix({
-  a,
-  b,
-}: {
-  a: [number, number, number, number];
-  b: [number, number, number, number];
-}) {
+function FrictionMatrix({ a, b }: { a: Vec5; b: Vec5 }) {
   return (
     <div style={st.vizBox}>
-      <div style={st.vizTitle}>摩擦マトリクス（|A - B| 推定）</div>
+      <div style={st.vizTitle}>摩擦マトリクス（|A - B| 推定・5軸）</div>
       <div style={st.matrixGrid}>
         <div style={st.mHead} />
         {AXES.map((ax) => (
@@ -245,7 +246,7 @@ export default function Page() {
   const [flippedIds, setFlippedIds] = useState<number[]>([]);
   const [lockMemory, setLockMemory] = useState(false);
 
-  // 読込（10秒）
+  // 読込（15秒）
   const [slowPct, setSlowPct] = useState(3);
   const [retries, setRetries] = useState(0);
   const [errPulse, setErrPulse] = useState(false);
@@ -320,7 +321,7 @@ export default function Page() {
     const minRetryGapMs = retryGaps.length ? Math.round(Math.min(...retryGaps)) : -1;
 
     const log: Log = {
-      v: 4,
+      v: 5,
       n: (nick.trim() || '名無し').slice(0, 16),
       t: Math.round(now - t0Ref.current),
       coins: finalSelf + finalPochi + finalTama,
@@ -492,6 +493,13 @@ export default function Page() {
     };
   }, [phase]);
 
+  const toggleCorner = (idx: number) => {
+    if (!opened[idx]) {
+      s2Ref.current.corners++;
+      setOpened((o) => o.map((v, i) => (i === idx ? true : v)));
+    }
+  };
+
   const handleCardClick = (idx: number) => {
     if (selectedIdx === null) {
       setSelectedIdx(idx);
@@ -656,6 +664,7 @@ export default function Page() {
       const risk = maxGap >= 0.55 ? '高' : maxGap >= 0.3 ? '中' : '低';
       setCompareOut(
         `${a.n} vs ${b.n} | 差分最大:${risk}\n` +
+          `開放性(めくり): ${a.s2[2]}/4 vs ${b.s2[2]}/4\n` +
           `分配: ${a.s4.mode}(P:${a.s4.pochi}/T:${a.s4.tama}/戻:${a.s4.resets}/${a.s4.decisionMs}ms)` +
           ` vs ${b.s4.mode}(P:${b.s4.pochi}/T:${b.s4.tama}/戻:${b.s4.resets}/${b.s4.decisionMs}ms)\n` +
           `順列: [${a.s4.seq || '-'}] vs [${b.s4.seq || '-'}]`
@@ -666,6 +675,7 @@ export default function Page() {
   };
 
   const hudCoins = phase === 'split' ? selfCoins : totalEarned;
+  const openedCount = opened.filter(Boolean).length;
 
   const renderHud = (label: string) => (
     <div style={st.top}>
@@ -684,7 +694,7 @@ export default function Page() {
           <>
             <h1 style={st.h1}>SAN世界一つまらないゲーム</h1>
             <p style={st.p}>スタート後、各ページで好きなように操作してください。</p>
-            <p style={st.p}>制限時間は各10秒です。</p>
+            <p style={st.p}>制限時間は各15秒です。</p>
             <div style={st.col}>
               <input
                 value={nick}
@@ -757,41 +767,78 @@ export default function Page() {
         {phase === 's2' && (
           <>
             {renderHud('2 / 3')}
-            <div style={st.hint}>2枚タップで入替 / 同じカードをもう一度タップで整列</div>
-            <div style={st.row}>
-              {CORNERS.map((ic, i) => (
-                <button
-                  key={ic}
-                  style={st.corner}
-                  onClick={() => {
-                    if (!opened[i]) {
-                      s2Ref.current.corners++;
-                      setOpened((o) => o.map((v, idx) => (idx === i ? true : v)));
-                    }
-                  }}
-                >
-                  {opened[i] ? ic : '■'}
-                </button>
-              ))}
+            <div style={st.hint}>
+              四隅の絵柄めくり（{openedCount}/4） / 数字は2枚で入替・同枚で整列
             </div>
-            <div style={st.grid}>
-              {cards.map((num, i) => {
-                const isSel = selectedIdx === i;
-                return (
-                  <button
-                    key={`${num}-${i}`}
-                    style={{
-                      ...st.numCard,
-                      transform: aligned[i] ? 'translate(0px, 0px)' : 'translate(1px, 1px) rotate(1.5deg)',
-                      borderColor: isSel ? '#111' : aligned[i] ? '#555' : '#ccc',
-                      background: isSel ? '#efefef' : '#fff',
-                    }}
-                    onClick={() => handleCardClick(i)}
-                  >
-                    {num}
-                  </button>
-                );
-              })}
+            <div style={st.s2Frame}>
+              <button
+                type="button"
+                style={{
+                  ...st.cornerCard,
+                  background: opened[0] ? '#fff' : '#2f2f2f',
+                  color: opened[0] ? '#111' : '#f5f5f3',
+                }}
+                onClick={() => toggleCorner(0)}
+              >
+                {opened[0] ? CORNERS[0] : '？'}
+              </button>
+              <div />
+              <button
+                type="button"
+                style={{
+                  ...st.cornerCard,
+                  background: opened[1] ? '#fff' : '#2f2f2f',
+                  color: opened[1] ? '#111' : '#f5f5f3',
+                }}
+                onClick={() => toggleCorner(1)}
+              >
+                {opened[1] ? CORNERS[1] : '？'}
+              </button>
+
+              <div style={st.grid}>
+                {cards.map((num, i) => {
+                  const isSel = selectedIdx === i;
+                  return (
+                    <button
+                      key={`${num}-${i}`}
+                      type="button"
+                      style={{
+                        ...st.numCard,
+                        transform: aligned[i] ? 'translate(0px, 0px)' : 'translate(1px, 1px) rotate(1.5deg)',
+                        borderColor: isSel ? '#111' : aligned[i] ? '#555' : '#ccc',
+                        background: isSel ? '#efefef' : '#fff',
+                      }}
+                      onClick={() => handleCardClick(i)}
+                    >
+                      {num}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                style={{
+                  ...st.cornerCard,
+                  background: opened[2] ? '#fff' : '#2f2f2f',
+                  color: opened[2] ? '#111' : '#f5f5f3',
+                }}
+                onClick={() => toggleCorner(2)}
+              >
+                {opened[2] ? CORNERS[2] : '？'}
+              </button>
+              <div />
+              <button
+                type="button"
+                style={{
+                  ...st.cornerCard,
+                  background: opened[3] ? '#fff' : '#2f2f2f',
+                  color: opened[3] ? '#111' : '#f5f5f3',
+                }}
+                onClick={() => toggleCorner(3)}
+              >
+                {opened[3] ? CORNERS[3] : '？'}
+              </button>
             </div>
             <div style={st.row}>
               <button
@@ -866,7 +913,7 @@ export default function Page() {
 
         {phase === 'memory' && (
           <>
-            {renderHud('神経衰弱（12枚・10秒）')}
+            {renderHud('神経衰弱（12枚・15秒）')}
             <div style={st.hint}>同じ文字（A〜F）を揃えると+1コイン</div>
             <div style={st.memGrid}>
               {deck.map((c) => {
@@ -976,7 +1023,7 @@ export default function Page() {
             {selfLog && (
               <>
                 <div style={st.hint}>
-                  原資:{selfLog.s4.pool} / P:{selfLog.s4.pochi} / T:{selfLog.s4.tama} / 戻し:{selfLog.s4.resets} / 迷い:{selfLog.s4.decisionMs}ms / 順:[{selfLog.s4.seq || '-'}]
+                  めくり:{selfLog.s2[2]}/4 / 原資:{selfLog.s4.pool} / P:{selfLog.s4.pochi} / T:{selfLog.s4.tama} / 戻し:{selfLog.s4.resets} / 迷い:{selfLog.s4.decisionMs}ms / 順:[{selfLog.s4.seq || '-'}]
                 </div>
                 <Waveform a={toVec(selfLog)} b={peerLog ? toVec(peerLog) : undefined} />
                 {peerLog && <FrictionMatrix a={toVec(selfLog)} b={toVec(peerLog)} />}
@@ -1012,7 +1059,7 @@ export default function Page() {
 
 const st: Record<string, React.CSSProperties> = {
   wrap: { minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 16, background: '#f5f5f3' },
-  card: { width: '100%', maxWidth: 540, background: '#fff', border: '1px solid #ddd', borderRadius: 10, padding: 24 },
+  card: { width: '100%', maxWidth: 560, background: '#fff', border: '1px solid #ddd', borderRadius: 10, padding: 24 },
   errCard: { background: '#d9d9d9', borderColor: '#b5b5b5', color: '#2b2b2b' },
   h1: { fontSize: '1.25rem', margin: '0 0 14px' },
   p: { margin: '0 0 8px', fontSize: '0.95rem' },
@@ -1032,8 +1079,26 @@ const st: Record<string, React.CSSProperties> = {
   shelter: { position: 'absolute', left: '54%', top: 2, fontSize: '0.72rem', color: '#666' },
   dot: { position: 'absolute', top: 52, width: 22, height: 22, borderRadius: '50%', transition: 'left 0.15s' },
   coin: { position: 'absolute', right: 12, top: 48, fontSize: '1.2rem' },
-  corner: { width: 44, height: 36, border: '1px dashed #bbb', background: '#fafafa', borderRadius: 6, cursor: 'pointer' },
-  grid: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginTop: 12 },
+  s2Frame: {
+    display: 'grid',
+    gridTemplateColumns: '52px 1fr 52px',
+    gridTemplateRows: '46px auto 46px',
+    gap: 8,
+    alignItems: 'center',
+    marginTop: 12,
+  },
+  cornerCard: {
+    width: 52,
+    height: 46,
+    border: '1px solid #888',
+    borderRadius: 8,
+    cursor: 'pointer',
+    fontSize: '1.2rem',
+    fontWeight: 700,
+    display: 'grid',
+    placeItems: 'center',
+  },
+  grid: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 },
   numCard: { padding: '14px 0', border: '1px solid #ccc', background: '#fff', borderRadius: 6, cursor: 'pointer', fontWeight: 600 },
   dotGrid: { display: 'grid', gridTemplateColumns: 'repeat(3, 38px)', gap: 12, justifyContent: 'center', marginTop: 14 },
   colorDot: { width: 38, height: 38, borderRadius: '50%', border: '1px solid #777', cursor: 'pointer' },
@@ -1047,7 +1112,7 @@ const st: Record<string, React.CSSProperties> = {
   pre: { marginTop: 10, padding: 10, background: '#fafafa', border: '1px solid #ddd', borderRadius: 6, fontSize: '0.8rem', whiteSpace: 'pre-wrap' },
   vizBox: { border: '1px solid #e2e2e2', borderRadius: 8, padding: 10, background: '#fafafa', marginTop: 10 },
   vizTitle: { fontSize: '0.78rem', fontWeight: 600, color: '#444', marginBottom: 4 },
-  matrixGrid: { display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 3, marginTop: 6 },
-  mHead: { fontSize: '0.68rem', textAlign: 'center', color: '#555', padding: '4px 2px', fontWeight: 600 },
-  mCell: { fontSize: '0.74rem', textAlign: 'center', padding: '8px 2px', borderRadius: 4, fontWeight: 600 },
+  matrixGrid: { display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 3, marginTop: 6 },
+  mHead: { fontSize: '0.66rem', textAlign: 'center', color: '#555', padding: '4px 2px', fontWeight: 600 },
+  mCell: { fontSize: '0.72rem', textAlign: 'center', padding: '7px 2px', borderRadius: 4, fontWeight: 600 },
 };
