@@ -119,7 +119,11 @@ function FrictionMatrix({
 }
 
 function makeShuffledColors(): ColorKey[] {
-  const base: ColorKey[] = ['red', 'red', 'blue', 'blue', 'yellow', 'yellow'];
+  const base: ColorKey[] = [
+    'red', 'red', 'red',
+    'blue', 'blue', 'blue',
+    'yellow', 'yellow', 'yellow',
+  ];
   for (let i = base.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [base[i], base[j]] = [base[j], base[i]];
@@ -132,7 +136,7 @@ export default function Page() {
   const [nick, setNick] = useState('');
   const [leftSec, setLeftSec] = useState(0);
 
-  // 獲得コイン内訳（1面:最大1, 2面:最大1, 色揃え:最大2, クイズ:最大4）
+  // 獲得コイン内訳（1面:最大1, 2面:最大1, 色揃え:最大3, クイズ:最大4）
   const [s1Coin, setS1Coin] = useState(0);
   const [s2Coin, setS2Coin] = useState(0);
   const [colorCoins, setColorCoins] = useState(0);
@@ -151,7 +155,7 @@ export default function Page() {
   const [aligned, setAligned] = useState<boolean[]>([]);
   const [opened, setOpened] = useState<boolean[]>([false, false, false, false]);
 
-  // ダミー色並べ（上下3個ずつ・計測なし）
+  // ダミー色並べ（3行×3列・計測なし）
   const [dots, setDots] = useState<ColorKey[]>([]);
   const [selDot, setSelDot] = useState<number | null>(null);
   const [awardedColors, setAwardedColors] = useState<Record<ColorKey, boolean>>({
@@ -373,8 +377,8 @@ export default function Page() {
     setDots(next);
     setSelDot(null);
 
-    // 上段(0..2)・下段(3..5)のどちらかで同色3つ揃ったら、その色につき1回だけ+1コイン
-    const rows: ColorKey[][] = [next.slice(0, 3), next.slice(3, 6)];
+    // 3段（0..2, 3..5, 6..8）のいずれかで同色3つ揃ったら、その色につき1回だけ+1コイン
+    const rows: ColorKey[][] = [next.slice(0, 3), next.slice(3, 6), next.slice(6, 9)];
     const matchedColors = new Set<ColorKey>();
     for (const r of rows) {
       if (r[0] === r[1] && r[1] === r[2]) {
@@ -599,7 +603,7 @@ export default function Page() {
         {phase === 'colors' && (
           <>
             {renderHud('3 / 3（色並べ）')}
-            <div style={st.hint}>上下3個ずつ並べて、どちらかの段を同色3つで揃えると+1コイン</div>
+            <div style={st.hint}>3段×3個を並べて、どれかの段を同色3つで揃えると+1コイン</div>
             <div style={st.dotGrid}>
               {dots.map((c, i) => (
                 <button
@@ -788,4 +792,3 @@ const st: Record<string, React.CSSProperties> = {
   mHead: { fontSize: '0.68rem', textAlign: 'center', color: '#555', padding: '4px 2px', fontWeight: 600 },
   mCell: { fontSize: '0.74rem', textAlign: 'center', padding: '8px 2px', borderRadius: 4, fontWeight: 600 },
 };
-
