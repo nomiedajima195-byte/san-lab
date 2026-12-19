@@ -240,7 +240,10 @@ export default function Page() {
 
   const s1Ref = useRef({ horns: 0, firstHorn: -1, steps: 0, hornsAfterShelter: 0, awarded: false });
   const s2Ref = useRef({ swaps: 0, realign: 0, corners: 0, skipped: 0, awarded: false });
-  const s3Ref = useRef({ retries: 0, retryTimes: [] as number[] });
+  const s3Ref = useRef<{ retries: number; retryTimes: number[] }>({
+    retries: 0,
+    retryTimes: [],
+  });
   const splitRef = useRef({
     pool: 0,
     self: 0,
@@ -262,7 +265,11 @@ export default function Page() {
     }
   };
 
-  const finalizeSession = (mode: SplitMode, note: string, forcedFinal?: { self: number; pochi: number; tama: number }) => {
+  const finalizeSession = (
+    mode: SplitMode,
+    note: string,
+    forcedFinal?: { self: number; pochi: number; tama: number }
+  ) => {
     clearMemoryTimer();
     const now = performance.now();
     const sp = splitRef.current;
@@ -272,9 +279,10 @@ export default function Page() {
     const decisionMs = splitStartRef.current > 0 ? Math.round(now - splitStartRef.current) : 0;
     const stayErr = errStartRef.current > 0 ? Math.round(now - errStartRef.current) : 0;
 
-    const gaps = sp.retryTimes;
+    const rawTimes = s3Ref.current?.retryTimes;
+    const times = Array.isArray(rawTimes) ? rawTimes : [];
     const retryGaps: number[] = [];
-    for (let i = 1; i < gaps.length; i++) retryGaps.push(gaps[i] - gaps[i - 1]);
+    for (let i = 1; i < times.length; i++) retryGaps.push(times[i] - times[i - 1]);
     const minRetryGapMs = retryGaps.length ? Math.round(Math.min(...retryGaps)) : -1;
 
     const log: Log = {
