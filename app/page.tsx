@@ -770,30 +770,29 @@ export default function Page() {
             <div style={st.hint}>
               四隅の絵柄めくり（{openedCount}/4） / 数字は2枚で入替・同枚で整列
             </div>
-            <div style={st.s2Frame}>
-              <button
-                type="button"
-                style={{
-                  ...st.cornerCard,
-                  background: opened[0] ? '#fff' : '#2f2f2f',
-                  color: opened[0] ? '#111' : '#f5f5f3',
-                }}
-                onClick={() => toggleCorner(0)}
-              >
-                {opened[0] ? CORNERS[0] : '？'}
-              </button>
-              <div />
-              <button
-                type="button"
-                style={{
-                  ...st.cornerCard,
-                  background: opened[1] ? '#fff' : '#2f2f2f',
-                  color: opened[1] ? '#111' : '#f5f5f3',
-                }}
-                onClick={() => toggleCorner(1)}
-              >
-                {opened[1] ? CORNERS[1] : '？'}
-              </button>
+            <div style={st.s2Stage}>
+              {(
+                [
+                  [0, st.cornerTL],
+                  [1, st.cornerTR],
+                  [2, st.cornerBL],
+                  [3, st.cornerBR],
+                ] as const
+              ).map(([idx, posStyle]) => (
+                <button
+                  key={CORNERS[idx]}
+                  type="button"
+                  style={{
+                    ...st.cornerCard,
+                    ...posStyle,
+                    background: opened[idx] ? '#fff' : '#2f2f2f',
+                    color: opened[idx] ? '#111' : '#f5f5f3',
+                  }}
+                  onClick={() => toggleCorner(idx)}
+                >
+                  {opened[idx] ? CORNERS[idx] : '？'}
+                </button>
+              ))}
 
               <div style={st.grid}>
                 {cards.map((num, i) => {
@@ -815,30 +814,6 @@ export default function Page() {
                   );
                 })}
               </div>
-
-              <button
-                type="button"
-                style={{
-                  ...st.cornerCard,
-                  background: opened[2] ? '#fff' : '#2f2f2f',
-                  color: opened[2] ? '#111' : '#f5f5f3',
-                }}
-                onClick={() => toggleCorner(2)}
-              >
-                {opened[2] ? CORNERS[2] : '？'}
-              </button>
-              <div />
-              <button
-                type="button"
-                style={{
-                  ...st.cornerCard,
-                  background: opened[3] ? '#fff' : '#2f2f2f',
-                  color: opened[3] ? '#111' : '#f5f5f3',
-                }}
-                onClick={() => toggleCorner(3)}
-              >
-                {opened[3] ? CORNERS[3] : '？'}
-              </button>
             </div>
             <div style={st.row}>
               <button
@@ -1079,27 +1054,49 @@ const st: Record<string, React.CSSProperties> = {
   shelter: { position: 'absolute', left: '54%', top: 2, fontSize: '0.72rem', color: '#666' },
   dot: { position: 'absolute', top: 52, width: 22, height: 22, borderRadius: '50%', transition: 'left 0.15s' },
   coin: { position: 'absolute', right: 12, top: 48, fontSize: '1.2rem' },
-  s2Frame: {
-    display: 'grid',
-    gridTemplateColumns: '52px 1fr 52px',
-    gridTemplateRows: '46px auto 46px',
-    gap: 8,
-    alignItems: 'center',
+  s2Stage: {
+    position: 'relative',
+    padding: '54px 60px',
     marginTop: 12,
+    border: '1px solid #e5e5e5',
+    borderRadius: 8,
+    background: '#fafafa',
   },
   cornerCard: {
-    width: 52,
-    height: 46,
+    position: 'absolute',
+    width: 48,
+    height: 44,
     border: '1px solid #888',
     borderRadius: 8,
     cursor: 'pointer',
-    fontSize: '1.2rem',
+    fontSize: '1.15rem',
     fontWeight: 700,
     display: 'grid',
     placeItems: 'center',
+    padding: 0,
   },
-  grid: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 },
-  numCard: { padding: '14px 0', border: '1px solid #ccc', background: '#fff', borderRadius: 6, cursor: 'pointer', fontWeight: 600 },
+  cornerTL: { top: 8, left: 8 },
+  cornerTR: { top: 8, right: 8 },
+  cornerBL: { bottom: 8, left: 8 },
+  cornerBR: { bottom: 8, right: 8 },
+  grid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+    gap: 8,
+    minWidth: 0,
+  },
+  numCard: {
+    width: '100%',
+    minHeight: 50,
+    padding: '12px 0',
+    border: '1px solid #ccc',
+    background: '#fff',
+    borderRadius: 6,
+    cursor: 'pointer',
+    fontWeight: 600,
+    display: 'grid',
+    placeItems: 'center',
+  },
   dotGrid: { display: 'grid', gridTemplateColumns: 'repeat(3, 38px)', gap: 12, justifyContent: 'center', marginTop: 14 },
   colorDot: { width: 38, height: 38, borderRadius: '50%', border: '1px solid #777', cursor: 'pointer' },
   memGrid: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginTop: 12 },
