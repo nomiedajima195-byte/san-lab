@@ -2,19 +2,34 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 
-type Phase = 'start' | 'boot' | 's1' | 's2' | 'transition_err' | 's4' | 'end';
+type Phase = 'start' | 's1' | 's2' | 'colors' | 'quiz' | 'slow_load' | 'split' | 'end';
+type ColorKey = 'red' | 'blue' | 'yellow';
 
 const CORNERS = ['🍙', '🚗', '☂️', '🔑'];
 const AXES = ['テンポ', '秩序', '耐性', '分配'] as const;
+
+const QUIZ = [
+  { q: '1問目：カンボジアの首都は？', choices: ['プノンペン', 'バンコク'], ans: 'プノンペン' },
+  { q: '2問目：7×4＋3は？', choices: ['31', '32'], ans: '31' },
+  { q: '3問目：クジラは魚か？哺乳類か？', choices: ['魚', '哺乳類'], ans: '哺乳類' },
+  { q: '4問目：200mlは何デシリットル？', choices: ['2', '0.2'], ans: '2' },
+] as const;
+
+const COLOR_STYLE: Record<ColorKey, { bg: string; label: string }> = {
+  red: { bg: '#d64545', label: '赤' },
+  blue: { bg: '#3b73c4', label: '青' },
+  yellow: { bg: '#dfb428', label: '黄' },
+};
 
 interface Log {
   n: string;
   t: number;
   coins: number;
-  s1: [number, number, number]; // [hornCount, hornFirstMs, steps]
-  s2: [number, number, number, number]; // [swapCount, realignCount, cornerOpens, skipped]
-  s3: [number, number]; // [retryClicks, stayMs] (2->4遷移エラー時のログ)
-  s4: [number, number, number]; // [selfCoins, pACoins, pBCoins]
+  s1: [number, number, number];
+  s2: [number, number, number, number];
+  s3: [number, number];
+  s4: [number, number, number];
+  slot: number;
 }
 
 function toVec(log: Log): [number, number, number, number] {
@@ -103,15 +118,25 @@ function FrictionMatrix({
   );
 }
 
+function makeShuffledColors(): ColorKey[] {
+  const base: ColorKey[] = ['red', 'red', 'red', 'blue', 'blue', 'blue', 'yellow', 'yellow', 'yellow'];
+  for (let i = base.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [base[i], base[j]] = [base[j], base[i]];
+  }
+  return base;
+}
+
 export default function Page() {
   const [phase, setPhase] = useState<Phase>('start');
   const [nick, setNick] = useState('');
   const [leftSec, setLeftSec] = useState(0);
-  const [coins, setCoins] = useState(0);
 
-  // Loading gimmick
-  const [loadPct, setLoadPct] = useState(12);
-  const [loadMsg, setLoadMsg] = useState('telemetry.bin を展開中...');
+  // 獲得コイン内訳（1面:最大1, 2面:最大1, 色揃え:最大3, クイズ:最大4）
+  const [s1Coin, setS1Coin] = useState(0);
+  const [s2Coin, setS2Coin] = useState(0);
+  const [colorCoins, setColorCoins] = useState(0);
+  const [quizCoins, setQuizCoins] = useState(0);
 
   // S1
   const [px, setPx] = useState(12);
@@ -120,20 +145,35 @@ export default function Page() {
   const [gotCoin, setGotCoin] = useState(false);
   const [hornFlash, setHornFlash] = useState(false);
 
-  // S2 (並べ替え + 1pxズレ)
+  // S2
   const [cards, setCards] = useState<number[]>([]);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [aligned, setAligned] = useState<boolean[]>([]);
   const [opened, setOpened] = useState<boolean[]>([false, false, false, false]);
 
-  // 2 -> 4 遷移エラー
-  const [retries, setRetries] = useState(0);
-  const [errLoading, setErrLoading] = useState(false);
+  // ダミー色並べ（計測なし）
+  const [dots, setDots] = useState<ColorKey[]>([]);
+  const [selDot, setSelDot] = useState<number | null>(null);
+  const [awardedColors, setAwardedColors] = useState<Record<ColorKey, boolean>>({
+    red: false,
+    blue: false,
+    yellow: false,
+  });
 
-  // S4 (分配)
-  const [selfCoins, setSelfCoins] = useState(9);
-  const [pACoins, setPACoins] = useState(0);
-  const [pBCoins, setPBCoins] = useState(0);
+  // 無意味クイズ（4問）
+  const [qIdx, setQIdx] = useState(0);
+  const [answered, setAnswered] = useState<(boolean | null)[]>([null, null, null, null]);
+
+  // スローな遷移ロード（15秒で自動遷移）
+  const [slowPct, setSlowPct] = useState(3);
+  const [retries, setRetries] = useState(0);
+  const [errPulse, setErrPulse] = useState(false);
+
+  // 分配（ポチ＆タマ）＋スロット
+  const [selfCoins, setSelfCoins] = useState(0);
+  const [pochiCoins, setPochiCoins] = useState(0);
+  const [tamaCoins, setTamaCoins] = useState(0);
+  const [slotNote, setSlotNote] = useState('');
 
   // End
   const [selfLog, setSelfLog] = useState<Log | null>(null);
@@ -146,33 +186,37 @@ export default function Page() {
   const phaseStartRef = useRef(0);
   const errStartRef = useRef(0);
   const phaseRef = useRef<Phase>('start');
-  const coinsRef = useRef(0);
-  const selfCoinsRef = useRef(9);
-  const pACoinsRef = useRef(0);
-  const pBCoinsRef = useRef(0);
   const s1Ref = useRef({ horns: 0, firstHorn: -1, steps: 0, awarded: false });
   const s2Ref = useRef({ swaps: 0, realign: 0, corners: 0, skipped: 0, awarded: false });
-  const s3Ref = useRef({ retries: 0, awarded: false });
+  const s3Ref = useRef({ retries: 0 });
+  const poolRef = useRef(0);
+  const selfRef = useRef(0);
+  const pochiRef = useRef(0);
+  const tamaRef = useRef(0);
 
   phaseRef.current = phase;
-  coinsRef.current = coins;
-  selfCoinsRef.current = selfCoins;
-  pACoinsRef.current = pACoins;
-  pBCoinsRef.current = pBCoins;
 
-  const addCoins = (delta: number) => {
-    setCoins((prev) => {
-      const next = prev + delta;
-      coinsRef.current = next;
-      return next;
-    });
-  };
+  const totalEarned = s1Coin + s2Coin + colorCoins + quizCoins;
 
   const enterPhase = (next: Phase, sec = 0) => {
     phaseStartRef.current = performance.now();
-    if (next === 'transition_err') {
+    if (next === 'slow_load') {
       errStartRef.current = performance.now();
-      setErrLoading(false);
+      setSlowPct(3);
+      setErrPulse(false);
+    }
+    if (next === 'split') {
+      const pool = s1Ref.current.awarded ? 1 : 0;
+      const c2 = s2Ref.current.awarded ? 1 : 0;
+      const total = pool + c2 + colorCoins + quizCoins;
+      poolRef.current = total;
+      selfRef.current = total;
+      pochiRef.current = 0;
+      tamaRef.current = 0;
+      setSelfCoins(total);
+      setPochiCoins(0);
+      setTamaCoins(0);
+      setSlotNote('');
     }
     setLeftSec(sec);
     setPhase(next);
@@ -182,9 +226,11 @@ export default function Page() {
     t0Ref.current = performance.now();
     s1Ref.current = { horns: 0, firstHorn: -1, steps: 0, awarded: false };
     s2Ref.current = { swaps: 0, realign: 0, corners: 0, skipped: 0, awarded: false };
-    s3Ref.current = { retries: 0, awarded: false };
-    setCoins(0);
-    coinsRef.current = 0;
+    s3Ref.current = { retries: 0 };
+    setS1Coin(0);
+    setS2Coin(0);
+    setColorCoins(0);
+    setQuizCoins(0);
     setPx(12);
     setNpcX(88);
     setNpcSheltered(false);
@@ -193,56 +239,32 @@ export default function Page() {
     setSelectedIdx(null);
     setAligned(Array(12).fill(false));
     setOpened([false, false, false, false]);
+    setDots(makeShuffledColors());
+    setSelDot(null);
+    setAwardedColors({ red: false, blue: false, yellow: false });
+    setQIdx(0);
+    setAnswered([null, null, null, null]);
     setRetries(0);
-    setSelfCoins(9);
-    setPACoins(0);
-    setPBCoins(0);
-    selfCoinsRef.current = 9;
-    pACoinsRef.current = 0;
-    pBCoinsRef.current = 0;
     setCode('');
     setSelfLog(null);
     setPeerLog(null);
     setCompareOut('');
-    setLoadPct(8);
-    setLoadMsg('セッションを初期化中...');
-    enterPhase('boot', 0);
+    enterPhase('s1', 25);
   };
 
-  // 起動時ロード演出（いかにも読み込んでます感）
-  useEffect(() => {
-    if (phase !== 'boot') return;
-    const msgs = [
-      'セッションを初期化中...',
-      'ノード同期を確認中...',
-      'ダミー地形を生成中...',
-      '完了',
-    ];
-    let step = 0;
-    const id = window.setInterval(() => {
-      step++;
-      setLoadPct((p) => Math.min(99, p + 22 + Math.floor(Math.random() * 14)));
-      setLoadMsg(msgs[Math.min(msgs.length - 1, step)]);
-      if (step >= 3) {
-        window.clearInterval(id);
-        setTimeout(() => enterPhase('s1', 25), 350);
-      }
-    }, 420);
-    return () => window.clearInterval(id);
-  }, [phase]);
-
-  const finishAndEncode = (finalSelf: number, finalA: number, finalB: number) => {
-    const stayErr =
-      errStartRef.current > 0 ? Math.round(performance.now() - errStartRef.current) : 0;
-    const totalCoins = coinsRef.current + finalSelf;
+  const finishWithSlot = (mult: number, msg: string) => {
+    const stayErr = errStartRef.current > 0 ? Math.round(performance.now() - errStartRef.current) : 0;
+    const finalSelf = selfRef.current * mult;
+    setSlotNote(msg);
     const log: Log = {
       n: (nick.trim() || '名無し').slice(0, 16),
       t: Math.round(performance.now() - t0Ref.current),
-      coins: totalCoins,
+      coins: finalSelf + pochiRef.current + tamaRef.current,
       s1: [s1Ref.current.horns, s1Ref.current.firstHorn, s1Ref.current.steps],
       s2: [s2Ref.current.swaps, s2Ref.current.realign, s2Ref.current.corners, s2Ref.current.skipped],
       s3: [s3Ref.current.retries, stayErr],
-      s4: [finalSelf, finalA, finalB],
+      s4: [finalSelf, pochiRef.current, tamaRef.current],
+      slot: mult,
     };
     const bytes = new TextEncoder().encode(JSON.stringify(log));
     let bin = '';
@@ -252,23 +274,36 @@ export default function Page() {
     setPhase('end');
   };
 
-  // S1 / S2 / S4 カウントダウン
+  // カウントダウン（slow_load は 15秒後に必ず split へ自動遷移）
   useEffect(() => {
-    if (phase !== 's1' && phase !== 's2' && phase !== 's4') return;
+    if (phase === 'start' || phase === 'end') return;
     const id = window.setInterval(() => {
       setLeftSec((prev) => {
         if (prev <= 1) {
           const cur = phaseRef.current;
           if (cur === 's1') enterPhase('s2', 35);
-          else if (cur === 's2') enterPhase('transition_err', 15);
-          else if (cur === 's4') {
-            finishAndEncode(selfCoinsRef.current, pACoinsRef.current, pBCoinsRef.current);
-          }
+          else if (cur === 's2') enterPhase('colors', 15);
+          else if (cur === 'colors') enterPhase('quiz', 30);
+          else if (cur === 'quiz') enterPhase('slow_load', 15);
+          else if (cur === 'slow_load') enterPhase('split', 0);
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
+    return () => window.clearInterval(id);
+  }, [phase]);
+
+  // スローロードの進捗（15秒かけてじわじわ・たまに後退する）
+  useEffect(() => {
+    if (phase !== 'slow_load') return;
+    const id = window.setInterval(() => {
+      setSlowPct((p) => {
+        if (p >= 94) return 94;
+        const delta = Math.random() < 0.25 ? -2 : Math.random() < 0.65 ? 2 : 5;
+        return Math.max(3, Math.min(94, p + delta));
+      });
+    }, 900);
     return () => window.clearInterval(id);
   }, [phase]);
 
@@ -297,21 +332,19 @@ export default function Page() {
       return;
     }
     if (selectedIdx === idx) {
-      // 同じカードをもう一度押したら1px整列トグル
       s2Ref.current.realign++;
       if (!s2Ref.current.awarded) {
         s2Ref.current.awarded = true;
-        addCoins(1);
+        setS2Coin(1);
       }
       setAligned((a) => a.map((v, i) => (i === idx ? !v : v)));
       setSelectedIdx(null);
       return;
     }
-    // 2枚を入れ替え（スワップ）→ 入れ替えた2枚は少しズレた状態にする
     s2Ref.current.swaps++;
     if (!s2Ref.current.awarded) {
       s2Ref.current.awarded = true;
-      addCoins(1);
+      setS2Coin(1);
     }
     setCards((prev) => {
       const next = [...prev];
@@ -329,26 +362,69 @@ export default function Page() {
     setSelectedIdx(null);
   };
 
-  const handleRetryCircle = () => {
-    s3Ref.current.retries++;
-    setRetries((r) => r + 1);
-    setErrLoading(true);
-    window.setTimeout(() => {
-      setErrLoading(false);
-    }, 650);
+  const handleDotClick = (idx: number) => {
+    if (selDot === null) {
+      setSelDot(idx);
+      return;
+    }
+    if (selDot === idx) {
+      setSelDot(null);
+      return;
+    }
+    const next = [...dots];
+    [next[selDot], next[idx]] = [next[idx], next[selDot]];
+    setDots(next);
+    setSelDot(null);
+
+    // 同じ色が3つ連続して並んだら、その色につき1回だけ+1コイン
+    const keys: ColorKey[] = ['red', 'blue', 'yellow'];
+    setAwardedColors((prev) => {
+      const updated = { ...prev };
+      let added = 0;
+      for (const k of keys) {
+        if (updated[k]) continue;
+        const pos = next.map((c, i) => (c === k ? i : -1)).filter((i) => i >= 0);
+        const contiguous = pos.length === 3 && pos[1] === pos[0] + 1 && pos[2] === pos[1] + 1;
+        if (contiguous) {
+          updated[k] = true;
+          added++;
+        }
+      }
+      if (added > 0) setColorCoins((c) => c + added);
+      return updated;
+    });
   };
 
-  const allocCoin = (target: 'A' | 'B') => {
-    if (selfCoins <= 0) return;
-    setSelfCoins((s) => s - 1);
-    if (target === 'A') setPACoins((a) => a + 1);
-    else setPBCoins((b) => b + 1);
+  const handleAnswer = (choice: string) => {
+    if (answered[qIdx] !== null) return;
+    const ok = choice === QUIZ[qIdx].ans;
+    setAnswered((prev) => prev.map((v, i) => (i === qIdx ? ok : v)));
+    if (ok) setQuizCoins((c) => c + 1);
+  };
+
+  const alloc = (target: 'pochi' | 'tama') => {
+    if (selfRef.current <= 0) return;
+    selfRef.current -= 1;
+    if (target === 'pochi') pochiRef.current += 1;
+    else tamaRef.current += 1;
+    setSelfCoins(selfRef.current);
+    setPochiCoins(pochiRef.current);
+    setTamaCoins(tamaRef.current);
   };
 
   const resetSplit = () => {
-    setSelfCoins(9);
-    setPACoins(0);
-    setPBCoins(0);
+    selfRef.current = poolRef.current;
+    pochiRef.current = 0;
+    tamaRef.current = 0;
+    setSelfCoins(poolRef.current);
+    setPochiCoins(0);
+    setTamaCoins(0);
+  };
+
+  const handleSlotEnd = () => {
+    const hit = Math.random() < 0.9;
+    if (hit) finishWithSlot(2, 'スロット当たり（90%）：手元コインが2倍になりました');
+    else finishWithSlot(0, 'スロットハズレ（10%）：手元コインが0になりました');
   };
 
   const handleCompare = () => {
@@ -367,26 +443,28 @@ export default function Page() {
       const risk = maxGap >= 0.55 ? '高（要スクリーニング）' : maxGap >= 0.3 ? '中（条件付き）' : '低';
       setCompareOut(
         `${a.n} (${a.coins}🪙) vs ${b.n} (${b.coins}🪙)\n` +
-          `摩擦推定: ${risk}  |  S1クラクション:${a.s1[0]}/${b.s1[0]}  S2入替:${a.s2[0]}/${b.s2[0]}  ◎:${a.s3[0]}/${b.s3[0]}  残:${a.s4[0]}/${b.s4[0]}`
+          `摩擦推定: ${risk}  |  S1:${a.s1[0]}/${b.s1[0]}  S2入替:${a.s2[0]}/${b.s2[0]}  ◎:${a.s3[0]}/${b.s3[0]}  残:${a.s4[0]}/${b.s4[0]}`
       );
     } catch {
       setCompareOut('コードが不正です');
     }
   };
 
-  const renderHud = (stepLabel: string) => (
+  const hudCoins = phase === 'split' ? selfCoins : totalEarned;
+
+  const renderHud = (label: string) => (
     <div style={st.top}>
-      <span>{stepLabel}</span>
+      <span>{label}</span>
       <div style={st.hudRight}>
         {leftSec > 0 && <span>{leftSec}s</span>}
-        <span style={st.coinBadge}>🪙 {coins + (phase === 's4' ? selfCoins : 0)}</span>
+        <span style={st.coinBadge}>🪙 {hudCoins}</span>
       </div>
     </div>
   );
 
   return (
     <main style={st.wrap}>
-      <div style={phase === 'transition_err' ? { ...st.card, ...st.errCard } : st.card}>
+      <div style={phase === 'slow_load' ? { ...st.card, ...st.errCard } : st.card}>
         {phase === 'start' && (
           <>
             <h1 style={st.h1}>SAN世界一つまらないゲーム</h1>
@@ -404,19 +482,6 @@ export default function Page() {
               </button>
             </div>
           </>
-        )}
-
-        {phase === 'boot' && (
-          <div style={st.loadBox}>
-            <div style={st.loadTitle}>LOADING TELEMETRY</div>
-            <div style={st.loadBarTrack}>
-              <div style={{ ...st.loadBarFill, width: `${loadPct}%` }} />
-            </div>
-            <div style={st.loadMeta}>
-              <span>{loadMsg}</span>
-              <span>{loadPct}%</span>
-            </div>
-          </div>
         )}
 
         {phase === 's1' && (
@@ -445,7 +510,7 @@ export default function Page() {
                     if (nx >= 84 && !s1Ref.current.awarded) {
                       s1Ref.current.awarded = true;
                       setGotCoin(true);
-                      addCoins(1);
+                      setS1Coin(1);
                     }
                     return nx;
                   });
@@ -517,61 +582,129 @@ export default function Page() {
                 style={st.btn}
                 onClick={() => {
                   s2Ref.current.skipped = 1;
-                  enterPhase('transition_err', 15);
+                  enterPhase('colors', 15);
                 }}
               >
                 スキップ
               </button>
-              <button style={st.btnDark} onClick={() => enterPhase('transition_err', 15)}>
+              <button style={st.btnDark} onClick={() => enterPhase('colors', 15)}>
                 次へ
               </button>
             </div>
           </>
         )}
 
-        {phase === 'transition_err' && (
+        {phase === 'colors' && (
           <>
-            {renderHud('2 → 3 遷移中')}
-            <div style={st.errSysBox}>
-              <div style={st.errCode}>ERR_SYNC_STALL // ALLOC_HANDSHAKE</div>
-              <p style={st.errMsg}>
-                {errLoading
-                  ? '再同期中... [||||||........]'
-                  : '分配フェーズを読み込めませんでした。'}
-              </p>
-              <button aria-label="retry" style={st.circleBtn} onClick={handleRetryCircle}>
-                ◎
-              </button>
-              {retries > 0 && <div style={st.errSub}>attempt: {retries}</div>}
+            {renderHud('3 / 3（色並べ）')}
+            <div style={st.hint}>赤・青・黄の〇を並べ替えて、同色を3つ連続で揃えると+1コイン</div>
+            <div style={st.dotRow}>
+              {dots.map((c, i) => (
+                <button
+                  key={`${c}-${i}`}
+                  aria-label={COLOR_STYLE[c].label}
+                  onClick={() => handleDotClick(i)}
+                  style={{
+                    ...st.colorDot,
+                    background: COLOR_STYLE[c].bg,
+                    outline: selDot === i ? '3px solid #111' : 'none',
+                  }}
+                />
+              ))}
             </div>
             <div style={st.row}>
-              <button style={st.btnDark} onClick={() => enterPhase('s4', 25)}>
-                分配へ進む
+              <button style={st.btnDark} onClick={() => enterPhase('quiz', 30)}>
+                クイズへ
               </button>
             </div>
           </>
         )}
 
-        {phase === 's4' && (
+        {phase === 'quiz' && (
           <>
-            {renderHud('3 / 3')}
+            {renderHud('3 / 3（クイズ）')}
+            <p style={st.p}>{QUIZ[qIdx].q}</p>
+            <div style={st.row}>
+              {QUIZ[qIdx].choices.map((ch) => (
+                <button key={ch} style={st.btn} onClick={() => handleAnswer(ch)}>
+                  {ch}
+                </button>
+              ))}
+            </div>
+            {answered[qIdx] !== null && (
+              <div style={st.hint}>{answered[qIdx] ? '正解 (+1)' : '不正解'}</div>
+            )}
+            <div style={st.row}>
+              {qIdx < QUIZ.length - 1 ? (
+                <button style={st.btnDark} onClick={() => setQIdx((i) => i + 1)}>
+                  次の問題
+                </button>
+              ) : (
+                <button style={st.btnDark} onClick={() => enterPhase('slow_load', 15)}>
+                  次へ
+                </button>
+              )}
+            </div>
+          </>
+        )}
+
+        {phase === 'slow_load' && (
+          <>
+            {renderHud('読込中')}
+            <div style={st.errSysBox}>
+              <div style={st.errCode}>ERR_SLOW_STREAM // {leftSec}s後に分配へ移行</div>
+              <p style={st.errMsg}>
+                {errPulse ? '再接続を試行中...' : '分配データを読み込んでいます...'}
+              </p>
+              <div style={st.loadBarTrack}>
+                <div style={{ ...st.loadBarFill, width: `${slowPct}%` }} />
+              </div>
+              <div style={st.loadMeta}>
+                <span>packet queue: {retries + 1}</span>
+                <span>{slowPct}%</span>
+              </div>
+              <div style={{ marginTop: 14 }}>
+                <button
+                  aria-label="retry"
+                  style={st.circleBtn}
+                  onClick={() => {
+                    s3Ref.current.retries++;
+                    setRetries((r) => r + 1);
+                    setErrPulse(true);
+                    window.setTimeout(() => setErrPulse(false), 500);
+                  }}
+                >
+                  ◎
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        {phase === 'split' && (
+          <>
+            {renderHud('分配')}
+            <p style={st.p}>ポチとタマに山分けしますか？</p>
             <p style={st.p}>
-              手元: 🪙 {selfCoins} / 相手A: {pACoins} / 相手B: {pBCoins}
+              手元: 🪙 {selfCoins} / ポチ: {pochiCoins} / タマ: {tamaCoins}
             </p>
             <div style={st.row}>
-              <button style={st.btn} onClick={() => allocCoin('A')}>
-                相手Aに1枚
+              <button style={st.btn} onClick={() => alloc('pochi')}>
+                ポチに1枚
               </button>
-              <button style={st.btn} onClick={() => allocCoin('B')}>
-                相手Bに1枚
+              <button style={st.btn} onClick={() => alloc('tama')}>
+                タマに1枚
               </button>
               <button style={st.btn} onClick={resetSplit}>
                 戻す
               </button>
             </div>
             <div style={st.row}>
-              <button style={st.btnDark} onClick={() => finishAndEncode(selfCoins, pACoins, pBCoins)}>
-                終了
+              <button style={st.btnDark} onClick={() => finishWithSlot(1, 'このまま終了')}>
+                このまま終了
+              </button>
+              <button style={st.btn} onClick={handleSlotEnd}>
+                90％の確率で2倍になるスロットを引いて終了しますか？
               </button>
             </div>
           </>
@@ -579,6 +712,7 @@ export default function Page() {
 
         {phase === 'end' && (
           <>
+            {slotNote && <div style={st.hint}>{slotNote}</div>}
             {selfLog && (
               <>
                 <Waveform a={toVec(selfLog)} b={peerLog ? toVec(peerLog) : undefined} />
@@ -619,7 +753,7 @@ const st: Record<string, React.CSSProperties> = {
   errCard: { background: '#d9d9d9', borderColor: '#b5b5b5', color: '#2b2b2b' },
   h1: { fontSize: '1.25rem', margin: '0 0 14px' },
   p: { margin: '0 0 8px', fontSize: '0.95rem' },
-  hint: { fontSize: '0.76rem', color: '#666', marginBottom: 4 },
+  hint: { fontSize: '0.78rem', color: '#666', marginTop: 8 },
   col: { display: 'flex', flexDirection: 'column', gap: 10, marginTop: 16 },
   row: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 12 },
   top: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.8rem', color: '#555', marginBottom: 10 },
@@ -628,11 +762,9 @@ const st: Record<string, React.CSSProperties> = {
   input: { flex: 1, padding: 10, border: '1px solid #ccc', borderRadius: 6, background: '#fff' },
   btn: { padding: '9px 14px', border: '1px solid #bbb', background: '#fff', borderRadius: 6, cursor: 'pointer', color: '#222' },
   btnDark: { padding: '9px 14px', border: '1px solid #222', background: '#222', color: '#fff', borderRadius: 6, cursor: 'pointer' },
-  loadBox: { padding: '28px 12px', fontFamily: 'monospace' },
-  loadTitle: { fontSize: '0.82rem', letterSpacing: '0.08em', color: '#444', marginBottom: 10 },
-  loadBarTrack: { height: 10, background: '#ececec', border: '1px solid #ccc', borderRadius: 2, overflow: 'hidden' },
-  loadBarFill: { height: '100%', background: '#333', transition: 'width 0.3s ease' },
-  loadMeta: { display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', color: '#666', marginTop: 8 },
+  loadBarTrack: { height: 10, background: '#ececec', border: '1px solid #999', borderRadius: 2, overflow: 'hidden', marginTop: 10 },
+  loadBarFill: { height: '100%', background: '#333', transition: 'width 0.35s ease' },
+  loadMeta: { display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', color: '#555', marginTop: 6 },
   road: { position: 'relative', height: 110, border: '1px solid #ddd', borderRadius: 8, background: '#fafafa' },
   shelter: { position: 'absolute', left: '54%', top: 2, fontSize: '0.72rem', color: '#666' },
   dot: { position: 'absolute', top: 52, width: 22, height: 22, borderRadius: '50%', transition: 'left 0.15s' },
@@ -640,10 +772,11 @@ const st: Record<string, React.CSSProperties> = {
   corner: { width: 44, height: 36, border: '1px dashed #bbb', background: '#fafafa', borderRadius: 6, cursor: 'pointer' },
   grid: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginTop: 12 },
   numCard: { padding: '14px 0', border: '1px solid #ccc', background: '#fff', borderRadius: 6, cursor: 'pointer', fontWeight: 600 },
-  errSysBox: { padding: '32px 20px', border: '1px solid #9f9f9f', borderRadius: 4, background: '#cfcfcf', textAlign: 'center', fontFamily: 'monospace' },
+  dotRow: { display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 14 },
+  colorDot: { width: 38, height: 38, borderRadius: '50%', border: '1px solid #777', cursor: 'pointer' },
+  errSysBox: { padding: '26px 20px', border: '1px solid #9f9f9f', borderRadius: 4, background: '#cfcfcf', textAlign: 'center', fontFamily: 'monospace' },
   errCode: { fontSize: '0.75rem', color: '#4d4d4d', marginBottom: 8 },
-  errMsg: { margin: '0 0 18px', fontSize: '0.92rem', color: '#222' },
-  errSub: { marginTop: 10, fontSize: '0.72rem', color: '#555' },
+  errMsg: { margin: '0 0 10px', fontSize: '0.92rem', color: '#222' },
   circleBtn: { width: 52, height: 52, borderRadius: '50%', border: '1px solid #777', background: '#e5e5e5', color: '#111', fontSize: '1.4rem', cursor: 'pointer' },
   ta: { width: '100%', height: 76, fontFamily: 'monospace', fontSize: '0.78rem', padding: 8, border: '1px solid #ccc', borderRadius: 6, marginTop: 12 },
   pre: { marginTop: 10, padding: 10, background: '#fafafa', border: '1px solid #ddd', borderRadius: 6, fontSize: '0.8rem', whiteSpace: 'pre-wrap' },
