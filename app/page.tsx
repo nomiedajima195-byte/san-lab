@@ -4,10 +4,20 @@ import React, { useEffect, useRef, useState } from 'react';
 
 type Phase = 'start' | 's1' | 's2' | 'colors' | 'quiz' | 'memory' | 'slow_load' | 'split' | 'end';
 type ColorKey = 'red' | 'blue' | 'yellow';
+type SplitMode = 'split' | 'no_split';
 
 const CORNERS = ['🍙', '🚗', '☂️', '🔑'];
 const AXES = ['テンポ', '秩序', '耐性', '分配'] as const;
 const MEMORY_LABELS = ['A', 'B', 'C', 'D', 'E', 'F'] as const;
+const TIMER_SEC: Record<Exclude<Phase, 'start' | 'end'>, number> = {
+  s1: 10,
+  s2: 10,
+  colors: 10,
+  quiz: 10,
+  memory: 10,
+  slow_load: 10,
+  split: 10,
+};
 
 const QUIZ = [
   { q: '1問目：カンボジアの首都は？', choices: ['プノンペン', 'バンコク'], ans: 'プノンペン' },
@@ -30,21 +40,35 @@ interface MemoryCard {
 }
 
 interface Log {
+  v: 4;
   n: string;
   t: number;
   coins: number;
-  s1: [number, number, number];
-  s2: [number, number, number, number];
-  s3: [number, number];
-  s4: [number, number, number];
-  slot: number;
+  timeouts: number;
+  s1: [number, number, number, number]; // horns, firstHorn, steps, hornsAfterShelter
+  s2: [number, number, number, number]; // swaps, realign, corners, skipped
+  s3: [number, number, number]; // retries, stayMs, minRetryGapMs
+  s4: {
+    mode: SplitMode;
+    pool: number;
+    self: number;
+    pochi: number;
+    tama: number;
+    bias: number;
+    moves: number;
+    resets: number;
+    decisionMs: number;
+    firstAllocMs: number;
+    seq: string;
+  };
 }
 
 function toVec(log: Log): [number, number, number, number] {
-  const tempo = Math.min(1, log.s1[0] / 8) * 0.6 + (log.t < 45000 ? 0.4 : 0.15);
+  const tempo = Math.min(1, log.s1[2] / 8) * 0.6 + (log.t < 45000 ? 0.4 : 0.15);
   const order = Math.min(1, (log.s2[0] + log.s2[1]) / 14) * 0.75 + (log.s2[3] === 0 ? 0.25 : 0);
-  const stress = Math.min(1, log.s3[0] / 10) * 0.7 + (log.s1[1] >= 0 && log.s1[1] < 4000 ? 0.3 : 0);
-  const share = Math.max(0, Math.min(1, (9 - log.s4[0]) / 6));
+  const stress = Math.min(1, log.s3[0] / 8) * 0.7 + (log.timeouts > 0 ? 0.3 : 0);
+  const given = log.s4.mode === 'no_split' ? 0 : log.s4.pochi + log.s4.tama;
+  const share = log.s4.pool > 0 ? Math.max(0, Math.min(1, given / log.s4.pool)) : 0;
   return [
     Number(tempo.toFixed(2)),
     Number(order.toFixed(2)),
@@ -153,7 +177,7 @@ export default function Page() {
   const [nick, setNick] = useState('');
   const [leftSec, setLeftSec] = useState(0);
 
-  // 獲得コイン内訳
+  // 獲得コイン内訳（ダミー演出）
   const [s1Coin, setS1Coin] = useState(0);
   const [s2Coin, setS2Coin] = useState(0);
   const [colorCoins, setColorCoins] = useState(0);
@@ -173,7 +197,7 @@ export default function Page() {
   const [aligned, setAligned] = useState<boolean[]>([]);
   const [opened, setOpened] = useState<boolean[]>([false, false, false, false]);
 
-  // ダミー色並べ（3行×3列・計測なし）
+  // ダミー色並べ・クイズ・神経衰弱
   const [dots, setDots] = useState<ColorKey[]>([]);
   const [selDot, setSelDot] = useState<number | null>(null);
   const [awardedColors, setAwardedColors] = useState<Record<ColorKey, boolean>>({
@@ -181,26 +205,22 @@ export default function Page() {
     blue: false,
     yellow: false,
   });
-
-  // 無意味クイズ（4問）
   const [qIdx, setQIdx] = useState(0);
   const [answered, setAnswered] = useState<(boolean | null)[]>([null, null, null, null]);
-
-  // 神経衰弱（12枚・10秒）
   const [deck, setDeck] = useState<MemoryCard[]>([]);
   const [flippedIds, setFlippedIds] = useState<number[]>([]);
   const [lockMemory, setLockMemory] = useState(false);
 
-  // スローな遷移ロード（15秒で自動遷移）
+  // 読込（10秒）
   const [slowPct, setSlowPct] = useState(3);
   const [retries, setRetries] = useState(0);
   const [errPulse, setErrPulse] = useState(false);
 
-  // 分配（ポチ＆タマ）＋スロット
+  // 分配（ポチ・タマ）
   const [selfCoins, setSelfCoins] = useState(0);
   const [pochiCoins, setPochiCoins] = useState(0);
   const [tamaCoins, setTamaCoins] = useState(0);
-  const [slotNote, setSlotNote] = useState('');
+  const [endNote, setEndNote] = useState('');
 
   // End
   const [selfLog, setSelfLog] = useState<Log | null>(null);
@@ -212,21 +232,94 @@ export default function Page() {
   const t0Ref = useRef(0);
   const phaseStartRef = useRef(0);
   const errStartRef = useRef(0);
+  const splitStartRef = useRef(0);
   const phaseRef = useRef<Phase>('start');
-  const s1Ref = useRef({ horns: 0, firstHorn: -1, steps: 0, awarded: false });
+  const npcShelteredRef = useRef(false);
+  const timeoutsRef = useRef(0);
+  const memoryTimerRef = useRef<number | null>(null);
+
+  const s1Ref = useRef({ horns: 0, firstHorn: -1, steps: 0, hornsAfterShelter: 0, awarded: false });
   const s2Ref = useRef({ swaps: 0, realign: 0, corners: 0, skipped: 0, awarded: false });
-  const s3Ref = useRef({ retries: 0 });
-  const poolRef = useRef(0);
-  const selfRef = useRef(0);
-  const pochiRef = useRef(0);
-  const tamaRef = useRef(0);
+  const s3Ref = useRef({ retries: 0, retryTimes: [] as number[] });
+  const splitRef = useRef({
+    pool: 0,
+    self: 0,
+    pochi: 0,
+    tama: 0,
+    moves: 0,
+    resets: 0,
+    firstAllocMs: -1,
+    seq: [] as string[],
+  });
 
   phaseRef.current = phase;
-
   const totalEarned = s1Coin + s2Coin + colorCoins + quizCoins + memoryCoins;
 
-  const enterPhase = (next: Phase, sec = 0) => {
+  const clearMemoryTimer = () => {
+    if (memoryTimerRef.current !== null) {
+      window.clearTimeout(memoryTimerRef.current);
+      memoryTimerRef.current = null;
+    }
+  };
+
+  const finalizeSession = (mode: SplitMode, note: string, forcedFinal?: { self: number; pochi: number; tama: number }) => {
+    clearMemoryTimer();
+    const now = performance.now();
+    const sp = splitRef.current;
+    const finalSelf = forcedFinal ? forcedFinal.self : sp.self;
+    const finalPochi = forcedFinal ? forcedFinal.pochi : sp.pochi;
+    const finalTama = forcedFinal ? forcedFinal.tama : sp.tama;
+    const decisionMs = splitStartRef.current > 0 ? Math.round(now - splitStartRef.current) : 0;
+    const stayErr = errStartRef.current > 0 ? Math.round(now - errStartRef.current) : 0;
+
+    const gaps = sp.retryTimes;
+    const retryGaps: number[] = [];
+    for (let i = 1; i < gaps.length; i++) retryGaps.push(gaps[i] - gaps[i - 1]);
+    const minRetryGapMs = retryGaps.length ? Math.round(Math.min(...retryGaps)) : -1;
+
+    const log: Log = {
+      v: 4,
+      n: (nick.trim() || '名無し').slice(0, 16),
+      t: Math.round(now - t0Ref.current),
+      coins: finalSelf + finalPochi + finalTama,
+      timeouts: timeoutsRef.current,
+      s1: [
+        s1Ref.current.horns,
+        s1Ref.current.firstHorn,
+        s1Ref.current.steps,
+        s1Ref.current.hornsAfterShelter,
+      ],
+      s2: [s2Ref.current.swaps, s2Ref.current.realign, s2Ref.current.corners, s2Ref.current.skipped],
+      s3: [s3Ref.current.retries, stayErr, minRetryGapMs],
+      s4: {
+        mode,
+        pool: sp.pool,
+        self: finalSelf,
+        pochi: finalPochi,
+        tama: finalTama,
+        bias: finalPochi - finalTama,
+        moves: sp.moves,
+        resets: sp.resets,
+        decisionMs,
+        firstAllocMs: sp.firstAllocMs,
+        seq: sp.seq.slice(-24).join(','),
+      },
+    };
+
+    const bytes = new TextEncoder().encode(JSON.stringify(log));
+    let bin = '';
+    bytes.forEach((b) => (bin += String.fromCharCode(b)));
+    setEndNote(note);
+    setSelfLog(log);
+    setCode(btoa(bin));
+    setPhase('end');
+  };
+
+  const enterPhase = (next: Phase, fromTimeout = false) => {
+    clearMemoryTimer();
+    if (fromTimeout) timeoutsRef.current += 1;
     phaseStartRef.current = performance.now();
+
     if (next === 'memory') {
       setDeck(makeMemoryDeck());
       setFlippedIds([]);
@@ -240,25 +333,39 @@ export default function Page() {
     if (next === 'split') {
       const c1 = s1Ref.current.awarded ? 1 : 0;
       const c2 = s2Ref.current.awarded ? 1 : 0;
-      const total = c1 + c2 + colorCoins + quizCoins + memoryCoins;
-      poolRef.current = total;
-      selfRef.current = total;
-      pochiRef.current = 0;
-      tamaRef.current = 0;
-      setSelfCoins(total);
+      const pool = c1 + c2 + colorCoins + quizCoins + memoryCoins;
+      splitStartRef.current = performance.now();
+      splitRef.current = {
+        pool,
+        self: pool,
+        pochi: 0,
+        tama: 0,
+        moves: 0,
+        resets: 0,
+        firstAllocMs: -1,
+        seq: [],
+      };
+      setSelfCoins(pool);
       setPochiCoins(0);
       setTamaCoins(0);
-      setSlotNote('');
     }
-    setLeftSec(sec);
+    if (next === 'start' || next === 'end') {
+      setLeftSec(0);
+      setPhase(next);
+      return;
+    }
+    setLeftSec(TIMER_SEC[next]);
     setPhase(next);
   };
 
   const handleStart = () => {
+    clearMemoryTimer();
     t0Ref.current = performance.now();
-    s1Ref.current = { horns: 0, firstHorn: -1, steps: 0, awarded: false };
+    timeoutsRef.current = 0;
+    npcShelteredRef.current = false;
+    s1Ref.current = { horns: 0, firstHorn: -1, steps: 0, hornsAfterShelter: 0, awarded: false };
     s2Ref.current = { swaps: 0, realign: 0, corners: 0, skipped: 0, awarded: false };
-    s3Ref.current = { retries: 0 };
+    s3Ref.current = { retries: 0, retryTimes: [] };
     setS1Coin(0);
     setS2Coin(0);
     setColorCoins(0);
@@ -282,32 +389,11 @@ export default function Page() {
     setLockMemory(false);
     setRetries(0);
     setCode('');
+    setEndNote('');
     setSelfLog(null);
     setPeerLog(null);
     setCompareOut('');
-    enterPhase('s1', 25);
-  };
-
-  const finishWithSlot = (mult: number, msg: string) => {
-    const stayErr = errStartRef.current > 0 ? Math.round(performance.now() - errStartRef.current) : 0;
-    const finalSelf = selfRef.current * mult;
-    setSlotNote(msg);
-    const log: Log = {
-      n: (nick.trim() || '名無し').slice(0, 16),
-      t: Math.round(performance.now() - t0Ref.current),
-      coins: finalSelf + pochiRef.current + tamaRef.current,
-      s1: [s1Ref.current.horns, s1Ref.current.firstHorn, s1Ref.current.steps],
-      s2: [s2Ref.current.swaps, s2Ref.current.realign, s2Ref.current.corners, s2Ref.current.skipped],
-      s3: [s3Ref.current.retries, stayErr],
-      s4: [finalSelf, pochiRef.current, tamaRef.current],
-      slot: mult,
-    };
-    const bytes = new TextEncoder().encode(JSON.stringify(log));
-    let bin = '';
-    bytes.forEach((b) => (bin += String.fromCharCode(b)));
-    setSelfLog(log);
-    setCode(btoa(bin));
-    setPhase('end');
+    enterPhase('s1');
   };
 
   useEffect(() => {
@@ -316,12 +402,17 @@ export default function Page() {
       setLeftSec((prev) => {
         if (prev <= 1) {
           const cur = phaseRef.current;
-          if (cur === 's1') enterPhase('s2', 35);
-          else if (cur === 's2') enterPhase('colors', 15);
-          else if (cur === 'colors') enterPhase('quiz', 30);
-          else if (cur === 'quiz') enterPhase('memory', 10);
-          else if (cur === 'memory') enterPhase('slow_load', 15);
-          else if (cur === 'slow_load') enterPhase('split', 0);
+          if (cur === 's1') enterPhase('s2', true);
+          else if (cur === 's2') enterPhase('colors', true);
+          else if (cur === 'colors') enterPhase('quiz', true);
+          else if (cur === 'quiz') enterPhase('memory', true);
+          else if (cur === 'memory') enterPhase('slow_load', true);
+          else if (cur === 'slow_load') enterPhase('split', true);
+          else if (cur === 'split') {
+            const sp = splitRef.current;
+            const splitDone = sp.pochi > 0 || sp.tama > 0;
+            finalizeSession(splitDone ? 'split' : 'no_split', '時間切れで終了');
+          }
           return 0;
         }
         return prev - 1;
@@ -344,14 +435,13 @@ export default function Page() {
 
   useEffect(() => {
     if (phase !== 's1') return;
-    const delayMs = 5500 + Math.floor(Math.random() * 4500);
-    let sheltered = false;
+    const delayMs = 3000 + Math.floor(Math.random() * 3500);
     const moveId = window.setInterval(() => {
-      if (sheltered) return;
+      if (npcShelteredRef.current) return;
       setNpcX((x) => (x > 56 ? x - 3 : x));
     }, 180);
     const shelterTimer = window.setTimeout(() => {
-      sheltered = true;
+      npcShelteredRef.current = true;
       setNpcSheltered(true);
     }, delayMs);
     return () => {
@@ -413,9 +503,7 @@ export default function Page() {
     const rows: ColorKey[][] = [next.slice(0, 3), next.slice(3, 6), next.slice(6, 9)];
     const matchedColors = new Set<ColorKey>();
     for (const r of rows) {
-      if (r[0] === r[1] && r[1] === r[2]) {
-        matchedColors.add(r[0]);
-      }
+      if (r[0] === r[1] && r[1] === r[2]) matchedColors.add(r[0]);
     }
     if (matchedColors.size > 0) {
       setAwardedColors((prev) => {
@@ -464,7 +552,7 @@ export default function Page() {
         setFlippedIds([]);
       } else {
         setLockMemory(true);
-        window.setTimeout(() => {
+        memoryTimerRef.current = window.setTimeout(() => {
           setDeck((prev) =>
             prev.map((c) =>
               c.id === firstId || c.id === secondId ? { ...c, flipped: false } : c
@@ -472,34 +560,42 @@ export default function Page() {
           );
           setFlippedIds([]);
           setLockMemory(false);
+          memoryTimerRef.current = null;
         }, 450);
       }
     }
   };
 
   const alloc = (target: 'pochi' | 'tama') => {
-    if (selfRef.current <= 0) return;
-    selfRef.current -= 1;
-    if (target === 'pochi') pochiRef.current += 1;
-    else tamaRef.current += 1;
-    setSelfCoins(selfRef.current);
-    setPochiCoins(pochiRef.current);
-    setTamaCoins(tamaRef.current);
+    const sp = splitRef.current;
+    if (sp.self <= 0) return;
+    if (sp.firstAllocMs < 0 && splitStartRef.current > 0) {
+      sp.firstAllocMs = Math.round(performance.now() - splitStartRef.current);
+    }
+    sp.self -= 1;
+    sp.moves += 1;
+    if (target === 'pochi') {
+      sp.pochi += 1;
+      sp.seq.push('P');
+    } else {
+      sp.tama += 1;
+      sp.seq.push('T');
+    }
+    setSelfCoins(sp.self);
+    setPochiCoins(sp.pochi);
+    setTamaCoins(sp.tama);
   };
 
   const resetSplit = () => {
-    selfRef.current = poolRef.current;
-    pochiRef.current = 0;
-    tamaRef.current = 0;
-    setSelfCoins(poolRef.current);
+    const sp = splitRef.current;
+    sp.resets += 1;
+    sp.seq.push('R');
+    sp.self = sp.pool;
+    sp.pochi = 0;
+    sp.tama = 0;
+    setSelfCoins(sp.pool);
     setPochiCoins(0);
     setTamaCoins(0);
-  };
-
-  const handleSlotEnd = () => {
-    const hit = Math.random() < 0.9;
-    if (hit) finishWithSlot(2, 'スロット当たり（90%）：手元コインが2倍になりました');
-    else finishWithSlot(0, 'スロットハズレ（10%）：手元コインが0になりました');
   };
 
   const handleCompare = () => {
@@ -515,10 +611,12 @@ export default function Page() {
       const va = toVec(a);
       const vb = toVec(b);
       const maxGap = Math.max(...va.map((v, i) => Math.abs(v - vb[i])));
-      const risk = maxGap >= 0.55 ? '高（要スクリーニング）' : maxGap >= 0.3 ? '中（条件付き）' : '低';
+      const risk = maxGap >= 0.55 ? '高' : maxGap >= 0.3 ? '中' : '低';
       setCompareOut(
-        `${a.n} (${a.coins}🪙) vs ${b.n} (${b.coins}🪙)\n` +
-          `摩擦推定: ${risk}  |  S1:${a.s1[0]}/${b.s1[0]}  S2入替:${a.s2[0]}/${b.s2[0]}  ◎:${a.s3[0]}/${b.s3[0]}  残:${a.s4[0]}/${b.s4[0]}`
+        `${a.n} vs ${b.n} | 差分最大:${risk}\n` +
+          `分配: ${a.s4.mode}(P:${a.s4.pochi}/T:${a.s4.tama}/戻:${a.s4.resets}/${a.s4.decisionMs}ms)` +
+          ` vs ${b.s4.mode}(P:${b.s4.pochi}/T:${b.s4.tama}/戻:${b.s4.resets}/${b.s4.decisionMs}ms)\n` +
+          `順列: [${a.s4.seq || '-'}] vs [${b.s4.seq || '-'}]`
       );
     } catch {
       setCompareOut('コードが不正です');
@@ -531,7 +629,7 @@ export default function Page() {
     <div style={st.top}>
       <span>{label}</span>
       <div style={st.hudRight}>
-        {leftSec > 0 && <span>{leftSec}s</span>}
+        <span>{leftSec}s</span>
         <span style={st.coinBadge}>🪙 {hudCoins}</span>
       </div>
     </div>
@@ -544,7 +642,7 @@ export default function Page() {
           <>
             <h1 style={st.h1}>SAN世界一つまらないゲーム</h1>
             <p style={st.p}>スタート後、各ページで好きなように操作してください。</p>
-            <p style={st.p}>どんどん次のページに行っても良し、ゆっくりやるも良し。</p>
+            <p style={st.p}>制限時間は各10秒です。</p>
             <div style={st.col}>
               <input
                 value={nick}
@@ -600,13 +698,14 @@ export default function Page() {
                     s1Ref.current.firstHorn = Math.round(performance.now() - phaseStartRef.current);
                   }
                   s1Ref.current.horns++;
+                  if (npcShelteredRef.current) s1Ref.current.hornsAfterShelter++;
                   setHornFlash(true);
                   setTimeout(() => setHornFlash(false), 180);
                 }}
               >
                 {hornFlash ? 'プーッ！' : 'クラクション'}
               </button>
-              <button style={st.btnDark} onClick={() => enterPhase('s2', 35)}>
+              <button style={st.btnDark} onClick={() => enterPhase('s2')}>
                 次へ
               </button>
             </div>
@@ -657,12 +756,12 @@ export default function Page() {
                 style={st.btn}
                 onClick={() => {
                   s2Ref.current.skipped = 1;
-                  enterPhase('colors', 15);
+                  enterPhase('colors');
                 }}
               >
                 スキップ
               </button>
-              <button style={st.btnDark} onClick={() => enterPhase('colors', 15)}>
+              <button style={st.btnDark} onClick={() => enterPhase('colors')}>
                 次へ
               </button>
             </div>
@@ -688,7 +787,7 @@ export default function Page() {
               ))}
             </div>
             <div style={st.row}>
-              <button style={st.btnDark} onClick={() => enterPhase('quiz', 30)}>
+              <button style={st.btnDark} onClick={() => enterPhase('quiz')}>
                 クイズへ
               </button>
             </div>
@@ -715,7 +814,7 @@ export default function Page() {
                   次の問題
                 </button>
               ) : (
-                <button style={st.btnDark} onClick={() => enterPhase('memory', 10)}>
+                <button style={st.btnDark} onClick={() => enterPhase('memory')}>
                   次へ
                 </button>
               )}
@@ -747,7 +846,7 @@ export default function Page() {
               })}
             </div>
             <div style={st.row}>
-              <button style={st.btnDark} onClick={() => enterPhase('slow_load', 15)}>
+              <button style={st.btnDark} onClick={() => enterPhase('slow_load')}>
                 次へ
               </button>
             </div>
@@ -775,6 +874,7 @@ export default function Page() {
                   style={st.circleBtn}
                   onClick={() => {
                     s3Ref.current.retries++;
+                    s3Ref.current.retryTimes.push(performance.now());
                     setRetries((r) => r + 1);
                     setErrPulse(true);
                     window.setTimeout(() => setErrPulse(false), 500);
@@ -806,11 +906,23 @@ export default function Page() {
               </button>
             </div>
             <div style={st.row}>
-              <button style={st.btnDark} onClick={() => finishWithSlot(1, 'このまま終了')}>
-                このまま終了
+              <button
+                style={st.btnDark}
+                onClick={() => finalizeSession('split', '分配して終了')}
+              >
+                分配して終了
               </button>
-              <button style={st.btn} onClick={handleSlotEnd}>
-                90％の確率で2倍になるスロットを引いて終了しますか？
+              <button
+                style={st.btn}
+                onClick={() =>
+                  finalizeSession('no_split', '分配しないで終了', {
+                    self: splitRef.current.pool,
+                    pochi: 0,
+                    tama: 0,
+                  })
+                }
+              >
+                分配しないで終了
               </button>
             </div>
           </>
@@ -818,9 +930,12 @@ export default function Page() {
 
         {phase === 'end' && (
           <>
-            {slotNote && <div style={st.hint}>{slotNote}</div>}
+            {endNote && <div style={st.hint}>{endNote}</div>}
             {selfLog && (
               <>
+                <div style={st.hint}>
+                  原資:{selfLog.s4.pool} / P:{selfLog.s4.pochi} / T:{selfLog.s4.tama} / 戻し:{selfLog.s4.resets} / 迷い:{selfLog.s4.decisionMs}ms / 順:[{selfLog.s4.seq || '-'}]
+                </div>
                 <Waveform a={toVec(selfLog)} b={peerLog ? toVec(peerLog) : undefined} />
                 {peerLog && <FrictionMatrix a={toVec(selfLog)} b={toVec(peerLog)} />}
               </>
@@ -830,7 +945,7 @@ export default function Page() {
               <button style={st.btn} onClick={() => navigator.clipboard?.writeText(code)}>
                 コピー
               </button>
-              <button style={st.btn} onClick={() => setPhase('start')}>
+              <button style={st.btn} onClick={() => enterPhase('start')}>
                 最初へ
               </button>
             </div>
